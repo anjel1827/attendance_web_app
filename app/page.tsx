@@ -261,7 +261,7 @@ export default function Home() {
   const counts=['Present','Late','Absent','Pending'].map(status=>({status,count:data.rows.filter(row=>row.status===status).length}));
   const checkedIn=counts[0].count+counts[1].count;
   const attendanceRate=data.rows.length ? Math.round(100*checkedIn/data.rows.length)+'%' : '—';
-  const onTimeRate=checkedIn ? Math.round(100*counts[0].count/checkedIn)+'%' : '—';
+  const presentRate=checkedIn ? Math.round(100*counts[0].count/checkedIn)+'%' : '—';
   const dateLabel=new Intl.DateTimeFormat('en',{month:'short',day:'numeric',timeZone:'UTC'});
   const longDate=new Intl.DateTimeFormat('en',{weekday:'long',month:'long',day:'numeric',year:'numeric',timeZone:'UTC'});
   const shownDate=longDate.format(new Date(data.day+'T12:00:00Z'));
@@ -294,10 +294,10 @@ export default function Home() {
   const analytics=<section className="card attendance-chart">
     <div className="section-head"><div><h2>Daily check-in activity</h2><p>{dateLabel.format(new Date(trend[0].day+'T12:00:00Z'))} – {dateLabel.format(new Date(data.day+'T12:00:00Z'))} · {periodTotal} check-ins</p></div>
       <label>Period<select value={windowDays} onChange={event=>setWindowDays(Number(event.target.value))}><option value={7}>7 days</option><option value={14}>14 days</option><option value={30}>30 days</option></select></label></div>
-    <div className="chart-metrics"><div><small>Checked in · selected date</small><strong>{checkedIn} / {data.rows.length}</strong></div><div><small>Attendance · selected date</small><strong>{attendanceRate}</strong></div><div><small>On time · among arrivals</small><strong>{onTimeRate}</strong></div></div>
-    <div className="chart-key"><span><i/>On time</span><span><i/>Late</span></div>
+    <div className="chart-metrics"><div><small>Checked in · selected date</small><strong>{checkedIn} / {data.rows.length}</strong></div><div><small>Attendance · selected date</small><strong>{attendanceRate}</strong></div><div><small>Present · among arrivals</small><strong>{presentRate}</strong></div></div>
+    <div className="chart-key"><span><i/>Present</span><span><i/>Late</span></div>
     <div className="timeline" style={{gridTemplateColumns:'repeat('+windowDays+', minmax(48px, 1fr))'}}>
-      {trend.map(point=><button type="button" key={point.day} aria-current={point.day===data.day?'date':undefined} aria-label={point.label+': '+point.present+' on time, '+point.late+' late. Open class sessions.'} onClick={()=>openSession(point.day)}>
+      {trend.map(point=><button type="button" key={point.day} aria-current={point.day===data.day?'date':undefined} aria-label={point.label+': '+point.present+' present, '+point.late+' late. Open class sessions.'} onClick={()=>openSession(point.day)}>
         <span>{point.total||'–'}</span><span className="bar-track"><span className="bar-late" style={{height:point.late/peak*100+'%'}}/><span className="bar-present" style={{height:point.present/peak*100+'%'}}/></span><small>{point.label}</small>
       </button>)}
     </div>
@@ -385,7 +385,7 @@ export default function Home() {
       })}
     </section>}
     {tab==='Overview'&&overviewCalendar}
-    {tab==='Overview'&&(admin||data.role==='manager')&&<details className="card"><summary>Daily gate check-ins</summary>{analytics}</details>}
+    {tab==='Overview'&&(admin||data.role==='manager')&&<details className="card"><summary>Daily attendance check-ins</summary>{analytics}</details>}
     {((tab==='Overview'&&(admin||data.role==='manager'))||tab==='Students')&&<section className="card"><div className="section-head"><h2>{tab==='Students'?'Student directory':'Daily register'}</h2><input aria-label="Search records" placeholder="Search records" value={filter} onChange={event=>setFilter(event.target.value)}/><select aria-label="Filter by attendance status" value={statusFilter} onChange={event=>setStatusFilter(event.target.value)}><option value="">All statuses</option>{counts.map(({status})=><option key={status}>{status}</option>)}</select>{canExport&&tab==='Overview'&&<><a className="button" href={'/api/export?day='+data.day}>Excel</a><button type="button" onClick={()=>window.print()}>Print / PDF</button></>}</div>
       <div className="table-wrap"><table><thead><tr><th>Student</th><th>ID</th><th>Grade</th><th>Arrival</th><th>Status</th>{showRegisterActions&&<th>Actions</th>}</tr></thead><tbody>{rows.map(row=><tr key={row.id}><td>{row.name}</td><td>{row.id}</td><td>{row.grade||'—'}</td><td>{row.arrival||'—'}</td><td><span className={'pill '+row.status.toLowerCase()}>{row.status}</span></td>{showRegisterActions&&<td className="row-actions">{row.active===1&&(tab==='Students'?<><button onClick={()=>run(async()=>{setPhotos(await api<number[]>('students/'+encodeURIComponent(row.id)+'/photos'));setEditing(row);})}>Edit / photos</button><button onClick={()=>{if(window.confirm('Archive this student and remove their face templates?'))void run(async()=>{await api('students/'+encodeURIComponent(row.id),{method:'DELETE'});await refresh();});}}>Archive</button></>:!row.arrival&&<button disabled={busy} onClick={()=>run(async()=>{const result=await api<{message:string}>('manual/'+encodeURIComponent(row.id),{method:'POST'});await refresh();setNotice(result.message);})}>Record today</button>)}</td>}</tr>)}{rows.length===0&&<tr><td colSpan={showRegisterActions?6:5}>{filter||statusFilter?'No records match these filters.':'No attendance records for this date.'}</td></tr>}</tbody></table></div></section>}
     {admin&&tab==='Students'&&<section className="card"><h2>{editing?'Edit student':'Register a student'}</h2><form key={editing?.id||'new'} onSubmit={event=>formAction(event,async fields=>{

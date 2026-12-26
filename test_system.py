@@ -170,6 +170,12 @@ class SystemTest(unittest.TestCase):
                             page.get_by_role('button',name='Confirm closure').click()
                             expect(bob.get_by_text('Absent',exact=True)).to_be_visible(timeout=10000)
                             print('PASS: Raspberry local match -> backend attendance -> browser Present/Absent')
+                            page.get_by_role('button',name='Overview',exact=True).click()
+                            daily_register=page.locator('section.card').filter(has=page.get_by_role('heading',name='Daily register',exact=True))
+                            daily_alice=daily_register.get_by_role('row',name=re.compile('Integration Alice Updated'))
+                            expect(daily_alice.get_by_text('Present',exact=True)).to_be_visible(timeout=10000)
+                            expect(daily_alice.get_by_role('button',name='Record today')).to_have_count(0)
+                            print('PASS: Daily register reflects the same live attendance')
                             with backend.database() as db:
                                 self.assertEqual(db.execute('SELECT count(*) FROM device_attendance_events').fetchone()[0],1)
                         finally:
