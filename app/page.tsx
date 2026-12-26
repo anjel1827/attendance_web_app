@@ -11,6 +11,7 @@ type LessonList = {scope:string;subjects:string[];lessons:Lesson[]};
 type InviteDraft={id:string;name:string;role:'teacher'|'student';scope:string;subjects:string;email:string|null;status:string};
 type LessonTotal={id:string;name:string;grade:string;lessons:number;present:number;late:number;absent:number};
 type CalendarDay={day:string;lessons:number;present:number;late:number;absent:number;pending:number};
+type CameraDevice={id:number;name:string;grade:string;last_seen:string|null;synced_version:string|null;synced_at:string|null;sync_status:'not_synced'|'pending'|'synced'};
 const utcDay=(value:string)=>new Date(value+'T12:00:00Z');
 const dayKey=(value:Date)=>value.toISOString().slice(0,10);
 type Dashboard = {demo_day:string|null;role:Role;username:string;day:string;today:string;cutoff:string;rows:Student[];history:{day:string;status:string;count:number}[];activity:{day:string;name:string;arrival:string;status:string}[]};
@@ -73,7 +74,8 @@ export default function Home() {
   const [inviteToken,setInviteToken]=useState('');
   const [inviteInfo,setInviteInfo]=useState<{email:string;role:Role}|null>(null);
   const [inviteError,setInviteError]=useState('');
-  const [devices,setDevices]=useState<{id:number;name:string;grade:string;last_seen:string|null}[]>([]);
+  const [devices,setDevices]=useState<CameraDevice[]>([]);
+  const [liveRefreshError,setLiveRefreshError]=useState(false);
   const [pairToken,setPairToken]=useState('');
   const [accountSearch,setAccountSearch]=useState('');
   const [accountRole,setAccountRole]=useState('');
@@ -134,6 +136,49 @@ export default function Home() {
     return ()=>{current=false;};
   },[inviteToken]);
   useEffect(()=>()=>{stream.current?.getTracks().forEach(track=>track.stop());stream.current=null;},[tab, lessonCamera, lessonId]);
+
+  // Keep attendance and device sync status current without changing the selected lesson or date.
+  useEffect(()=>{
+    setLiveRefreshError(false);
+    if(!data||busy||!['Overview','Sessions','Devices'].includes(tab))return;
+    if(tab==='Devices'&&data.role!=='admin')return;
+    const controller=new AbortController();
+    const options={signal:controller.signal};
+    const day=encodeURIComponent(data.day);
+    let inFlight=false;
+    async function poll(){
+      if(inFlight||document.hidden)return;
+      inFlight=true;
+      try{
+        if(tab==='Devices'){
+          const result=await api<CameraDevice[]>('camera-devices',options);
+          if(!controller.signal.aborted)setDevices(result);
+        }else if(tab==='Sessions'){
+          const [sessions,studentTotals]=await Promise.all([
+            api<LessonList>('lessons?day='+day+'&demo='+demo,options),
+            api<LessonTotal[]>('lesson-totals?demo='+demo,options),
+          ]);
+          if(!controller.signal.aborted){
+            setLessonList(sessions);setTotals(studentTotals);
+            setLessonId(current=>sessions.lessons.some(lesson=>lesson.id===current)?current:sessions.lessons[0]?.id??null);
+          }
+        }else{
+          const [dashboard,sessions,monthRows,report]=await Promise.all([
+            api<Dashboard>('dashboard?day='+day,options),
+            api<LessonList>('lessons?day='+day+'&demo='+demo,options),
+            api<CalendarDay[]>('attendance-calendar?month='+day+'&demo='+demo,options),
+            api<typeof reports>('subject-report?demo='+demo,options),
+          ]);
+          if(!controller.signal.aborted){setData(dashboard);setLessonList(sessions);setCalendar(monthRows);setReports(report);}
+        }
+        if(!controller.signal.aborted)setLiveRefreshError(false);
+      }catch{
+        if(!controller.signal.aborted)setLiveRefreshError(true);
+      }finally{inFlight=false;}
+    }
+    const timer=window.setInterval(()=>void poll(),5000);
+    return ()=>{window.clearInterval(timer);controller.abort();};
+  },[data?.username,data?.role,data?.day,tab,demo,busy]);
 
   async function run(action:()=>Promise<void>) {
     setBusy(true);
@@ -326,6 +371,7 @@ export default function Home() {
     </nav><button className="signout" onClick={()=>run(async()=>{await api('logout',{method:'POST'});window.location.replace('/');})}>Sign out</button></aside>
     <main><header><div><p className="eyebrow">ATTENDANCE MANAGEMENT</p><h1>{tab}</h1></div>{tab==='Overview'&&<label>Attendance date<input type="date" value={data.day} onChange={event=>{const day=event.target.value;if(day)void run(()=>loadOverview(day));}}/></label>}</header>
     {notice&&<p className="notice" role="status">{notice}</p>}
+    {liveRefreshError&&<p className="notice" role="status">Live refresh unavailable. Showing the last loaded data; retrying automatically.</p>}
     {(tab==='Overview'||tab==='Sessions')&&data.demo_day&&<section className="card section-head">
       <strong>{demo?'Presentation attendance · Simulated records':'Live attendance'}</strong>
       <button type="button" disabled={busy} onClick={()=>run(()=>loadOverview(demo?data.today:data.demo_day!,!demo))}>{demo?'View live attendance':'View presentation attendance'}</button>
@@ -352,7 +398,7 @@ export default function Home() {
     {admin&&tab==='Students'&&<section className="card"><h2>{editing?'Edit student':'Register a student'}</h2><form key={editing?.id||'new'} onSubmit={event=>formAction(event,async fields=>{
       if(editing) await api('students/'+encodeURIComponent(editing.id),json('PATCH',Object.fromEntries(fields)));
       else await api('students',{method:'POST',body:fields});
-      setEditing(null);await refresh();setNotice('Student saved.');
+      setEditing(null);await refresh();setNotice('Student saved. Paired cameras will synchronize the updated class gallery.');
     })}>
       {!editing&&<label>Student ID<input name="id" maxLength={40} required/></label>}
       <label>Full name<input name="name" defaultValue={editing?.name} required/></label>
@@ -362,17 +408,17 @@ export default function Home() {
       <button disabled={busy}>Save student</button>{editing&&<button type="button" onClick={()=>setEditing(null)}>Cancel</button>}
     </form></section>}
     {admin&&tab==='Camera'&&<section className="card"><h2>Face check-in</h2><video ref={video} autoPlay playsInline muted/><div className="row-actions"><button disabled={busy||ready} onClick={camera}>Enable camera</button><button disabled={busy||!ready} onClick={()=>run(async()=>{const result=await api<{message:string}>('check-in',json('POST',{image:snapshot().toDataURL('image/jpeg',0.85)}));await refresh();setNotice(result.message);})}>Check in</button></div></section>}
-    {admin&&tab==='Students'&&editing&&<section className="card"><h2>Enrolled photos for {editing.name}</h2><p>New photos are used for recognition immediately. Refresh rebuilds this student's face templates from their saved photos.</p>
+    {admin&&tab==='Students'&&editing&&<section className="card"><h2>Enrolled photos for {editing.name}</h2><p>New photos are available to paired cameras after their next successful sync. Refresh rebuilds this student's face templates from their saved photos.</p>
       {photos.length>0&&<button type="button" disabled={busy} onClick={()=>run(async()=>{
         const result=await api<{count:number}>('students/'+encodeURIComponent(editing.id)+'/refresh-face',{method:'POST'});
-        setNotice(result.count+' face template(s) refreshed.');
+        setNotice(result.count+' face template(s) refreshed. Cameras will synchronize the update.');
       })}>Refresh face templates</button>}
       <div className="photo-grid">{photos.map(id=><img key={id} src={'/api/photos/'+id} alt="Enrolled face photo"/>)}</div>
       {photos.length===0&&<p>No photo previews saved yet.</p>}
       <form onSubmit={event=>formAction(event,async fields=>{
         const path='students/'+encodeURIComponent(editing.id)+'/photos';
         await api(path,{method:'POST',body:fields});
-        setPhotos(await api<number[]>(path));setNotice('Photos added.');
+        setPhotos(await api<number[]>(path));setNotice('Photos added. Cameras will synchronize the update.');
       })}><label>Add more photos (1–10 per upload)<input type="file" name="photos" accept="image/*" multiple required/></label><button disabled={busy}>Upload photos</button></form>
     </section>}
     {tab==='Sessions'&&<>
@@ -407,10 +453,11 @@ export default function Home() {
         </tbody>{totals.length>0&&<tfoot><tr><th colSpan={2}>Total attendance records</th><th>{sumTotals.lessons}</th><th>{sumTotals.present}</th><th>{sumTotals.late}</th><th>{sumTotals.absent}</th><th>{(100*sumTotals.present/sumTotals.lessons).toFixed(1)}%</th></tr></tfoot>}</table></div></section>
       {lesson&&<section className="card lesson-card"><div className="section-head lesson-head"><div><span className={'pill '+(lesson.closed?'absent':'present')}>{lesson.closed?'Closed':'Open'}</span><h2>{lesson.title.replace(/^DEMO - /,'')}</h2>{lesson.is_demo&&<p className="notice">Presentation attendance · simulated records</p>}
         <p>Class {displayClass(lesson.grade)} · Started {lesson.opened.slice(11,16)}{lesson.closed?' · Closed at '+lesson.closed.slice(11,16):''}</p></div>
-        {lesson.editable&&!lesson.closed&&<div className="row-actions"><button type="button" disabled={busy} onClick={()=>{setReady(false);setLessonCamera(!lessonCamera);}}>{lessonCamera?'Hide camera':'Use camera'}</button><button className="close-lesson" type="button" disabled={busy} onClick={()=>setCloseConfirmation(lesson.id)}>Close session</button></div>}
+        {lesson.editable&&!lesson.closed&&<div className="row-actions"><button type="button" disabled={busy} onClick={()=>{setReady(false);setLessonCamera(!lessonCamera);}}>{lessonCamera?'Hide camera':'Browser camera (fallback)'}</button><button className="close-lesson" type="button" disabled={busy} onClick={()=>setCloseConfirmation(lesson.id)}>Close session</button></div>}
       </div>
+      {!lesson.is_demo&&!lesson.closed&&<p role="status">Paired Raspberry Pi cameras for this class can check students in automatically. Attendance updates every 5 seconds.</p>}
       {lesson.editable&&!lesson.closed&&closeConfirmation===lesson.id&&<section className="lesson-confirm" aria-label="Confirm lesson closure">
-        <strong>Close this lesson?</strong><p>Students without a check-in will be marked absent, and this lesson will stop accepting arrivals.</p>
+        <strong>Close this lesson?</strong><p>Students without a check-in will be marked absent. Queued device events detected during this lesson may still arrive.</p>
         <div className="row-actions"><button type="button" disabled={busy} onClick={()=>setCloseConfirmation(null)}>Keep open</button>
         <button type="button" className="close-lesson" disabled={busy} onClick={()=>run(async()=>{
           await api('lessons/'+lesson.id+'/close',{method:'POST'});setCloseConfirmation(null);setLessonCamera(false);setReady(false);await refreshLessons(data.day);
@@ -438,19 +485,19 @@ export default function Home() {
       })}>Undo check-in</button>}</td>}</tr>)}
       {!lessonRows.length&&<tr><td colSpan={lesson.editable&&!lesson.closed?4:3}>No students match these filters.</td></tr>}</tbody></table></div></section>}
     </>}
-    {admin&&tab==='Devices'&&<section className="card"><h2>Classroom cameras</h2><p>Pair each Raspberry Pi with the exact class in its student profiles.</p>
+    {admin&&tab==='Devices'&&<section className="card"><h2>Classroom cameras</h2><p>Pair each Raspberry Pi with the exact class in its student profiles. Face templates synchronize automatically; status updates every 5 seconds.</p>
       <form onSubmit={event=>formAction(event,async fields=>{
         setPairToken('');
         const result=await api<{token:string}>('camera-devices',json('POST',Object.fromEntries(fields)));
         setPairToken(result.token);setDevices(await api<typeof devices>('camera-devices'));
       })}><label>Device name<input name="name" maxLength={80} required/></label>
       <label>Exact class<input name="grade" maxLength={40} required/></label><button disabled={busy}>Pair camera</button></form>
-      {pairToken&&<label>One-time setup token<input readOnly value={pairToken} onFocus={event=>event.target.select()}/></label>}
-      <div className="table-wrap"><table><thead><tr><th>Device</th><th>Class</th><th>Last contact</th><th>Access</th></tr></thead><tbody>
-      {devices.map(device=><tr key={device.id}><td>{device.name}</td><td>{device.grade}</td><td>{device.last_seen?.replace('T',' ').slice(0,19)||'Never connected'}</td><td>
+      {pairToken&&<><label>One-time setup token<input readOnly value={pairToken} onFocus={event=>event.target.select()}/></label><p>Set <code>LIVETRACE_DEVICE_TOKEN</code> to this token and <code>LIVETRACE_BACKEND_URL</code> to the reachable backend URL in the Pi's .env file.</p></>}
+      <div className="table-wrap"><table><thead><tr><th>Device</th><th>Class</th><th>Last contact</th><th>Face templates</th><th>Last sync</th><th>Access</th></tr></thead><tbody>
+      {devices.map(device=><tr key={device.id}><td>{device.name}</td><td>{device.grade}</td><td>{device.last_seen?.replace('T',' ').slice(0,19)||'Never connected'}</td><td><span className={'pill '+(device.sync_status==='synced'?'present':'pending')}>{device.sync_status==='synced'?'Up to date':device.sync_status==='pending'?'Update pending':'Not synced yet'}</span></td><td>{device.synced_at?.replace('T',' ').slice(0,19)||'—'}</td><td>
       <button disabled={busy} onClick={()=>{if(window.confirm('Revoke access for this camera?'))void run(async()=>{
         await api('camera-devices/'+device.id,{method:'DELETE'});setDevices(await api<typeof devices>('camera-devices'));
-      });}}>Revoke</button></td></tr>)}</tbody></table></div></section>}
+      });}}>Revoke</button></td></tr>)}{!devices.length&&<tr><td colSpan={6}>No paired cameras yet.</td></tr>}</tbody></table></div></section>}
     {tab==='Timetable'&&<section className="card"><div className="section-head"><div><h2>Grade 12 timetable</h2><p>Week 13 · 13–17 December 2026</p></div>
         {tableGrade&&<label>Class<select value={tableGrade} onChange={event=>setTableGrade(event.target.value)}>{Object.keys(timetable).map(grade=><option key={grade}>{grade}</option>)}</select></label>}
       </div>

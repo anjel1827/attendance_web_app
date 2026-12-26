@@ -1,0 +1,177 @@
+"""Browser-to-backend-to-device integration test using an isolated SQLite database.
+
+Build the frontend with its default backend URL before running. Ports 3070 and
+8070 must be free. Uses Microsoft Edge and synthetic face inference only.
+"""
+import importlib.util
+import os
+import re
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import types
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import cv2
+import numpy as np
+import requests
+import uvicorn
+from playwright.sync_api import expect, sync_playwright
+
+
+class SystemTest(unittest.TestCase):
+    def test_enrollment_pairing_recognition_and_live_attendance(self):
+        web = Path(os.getenv('LIVETRACE_WEB_DIR', Path(__file__).resolve().parent))
+        backend_dir = Path(os.getenv('LIVETRACE_BACKEND_DIR', web.parent / 'live_attendance_ai'))
+        raspberry_dir = Path(os.getenv('LIVETRACE_RASPBERRY_DIR', web.parent / 'resp_code'))
+        sys.path.insert(0, str(raspberry_dir))
+        from device_client import DeviceClient
+        insightface = types.ModuleType('insightface')
+        insightface_app = types.ModuleType('insightface.app')
+        insightface_app.FaceAnalysis = object
+        with patch.dict(sys.modules, {'insightface': insightface, 'insightface.app': insightface_app,
+                                      'onnxruntime': types.ModuleType('onnxruntime')}):
+            from recognition.pipeline import RecognitionPipeline
+            from recognition.liveness import LivenessResult
+
+        # Reserve the backend port before starting anything. Never use a running production instance.
+        with socket.socket() as check:
+            check.bind(('127.0.0.1',3070))
+        listener = socket.socket()
+        listener.bind(('127.0.0.1',8070))
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with patch.dict(os.environ, {'LIVETRACE_DB':str(root/'system.db'),
+                                         'LIVETRACE_ADMIN_PASSWORD':'system-test-password',
+                                         'LIVETRACE_PUBLIC_ORIGIN':''}):
+                spec = importlib.util.spec_from_file_location('system_backend', backend_dir/'api.py')
+                backend = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(backend)
+
+            first = np.zeros(512,dtype=np.float32)
+            first[0] = 1
+            second = np.roll(first,1)
+
+            # Keep actual enrollment decoding/validation/storage; replace only face inference.
+            class SyntheticEngine:
+                def detect_faces(self, frame):
+                    return [first if frame.mean()<100 else second]
+                def extract_embedding(self, face):
+                    return face
+            backend.load_model = lambda: types.SimpleNamespace(engine=SyntheticEngine())
+            server = uvicorn.Server(uvicorn.Config(backend.app,log_level='error'))
+            thread = threading.Thread(target=server.run,kwargs={'sockets':[listener]},daemon=True)
+            thread.start()
+            process = None
+            try:
+                deadline=time.monotonic()+10
+                while not server.started and time.monotonic()<deadline:
+                    time.sleep(.05)
+                self.assertTrue(server.started)
+                with (root/'frontend.log').open('w') as log:
+                    process=subprocess.Popen(['node',str(web/'node_modules/next/dist/bin/next'),'start','--hostname','127.0.0.1','--port','3070'],cwd=web,stdout=log,stderr=subprocess.STDOUT)
+                    deadline=time.monotonic()+30
+                    while time.monotonic()<deadline:
+                        try:
+                            if requests.get('http://127.0.0.1:3070',timeout=1).ok:
+                                break
+                        except requests.RequestException:
+                            pass
+                        if process.poll() is not None:
+                            self.fail('Frontend exited during startup.')
+                        time.sleep(.2)
+                    else:
+                        self.fail('Frontend did not start.')
+
+                    with sync_playwright() as playwright:
+                        browser=playwright.chromium.launch(channel='msedge',headless=True)
+                        try:
+                            page=browser.new_page()
+                            page.goto('http://127.0.0.1:3070')
+                            page.get_by_label('Username',exact=True).fill('admin')
+                            page.get_by_label('Password',exact=True).fill('system-test-password')
+                            page.get_by_role('button',name='Sign in',exact=True).click()
+                            expect(page.get_by_role('heading',name='Overview',exact=True)).to_be_visible(timeout=15000)
+                            page.get_by_role('button',name='Students',exact=True).click()
+                            for student_id,name,color in [('s1','Integration Alice',20),('s2','Integration Bob',200)]:
+                                page.get_by_label('Student ID',exact=True).fill(student_id)
+                                page.get_by_label('Full name',exact=True).fill(name)
+                                page.get_by_label('Grade',exact=True).fill('Test Class')
+                                encoded=cv2.imencode('.jpg',np.full((16,16,3),color,dtype=np.uint8))[1].tobytes()
+                                page.get_by_label('Face photos (1–10)').set_input_files({'name':'synthetic.jpg','mimeType':'image/jpeg','buffer':encoded})
+                                page.get_by_role('button',name='Save student',exact=True).click()
+                                expect(page.get_by_role('row',name=re.compile(name))).to_be_visible(timeout=10000)
+                            print('PASS: browser enrollment -> backend records and embeddings')
+
+                            page.get_by_role('button',name='Devices',exact=True).click()
+                            page.get_by_label('Device name').fill('Integration Pi')
+                            page.get_by_label('Exact class').fill('Test Class')
+                            page.get_by_role('button',name='Pair camera').click()
+                            token=page.get_by_label('One-time setup token').input_value(timeout=10000)
+                            device_row=page.get_by_role('row',name=re.compile('Integration Pi'))
+                            expect(device_row.get_by_text('Not synced yet')).to_be_visible()
+                            device=DeviceClient('http://127.0.0.1:8070',token,root/'pi.db')
+                            pipeline=RecognitionPipeline()
+                            pipeline.engine.load_model=lambda:None
+                            pipeline.liveness.load_models=lambda:None
+                            pipeline.initialize(remote=True)
+                            device.poll(pipeline)
+                            expect(device_row.get_by_text('Up to date')).to_be_visible(timeout=12000)
+                            print('PASS: browser pairing -> Raspberry sync -> live sync status')
+
+                            page.get_by_role('button',name='Students',exact=True).click()
+                            page.get_by_role('row',name=re.compile('Integration Alice')).get_by_role('button',name='Edit / photos').click()
+                            page.get_by_label('Full name',exact=True).fill('Integration Alice Updated')
+                            page.get_by_role('button',name='Save student',exact=True).click()
+                            expect(page.get_by_role('row',name=re.compile('Integration Alice Updated'))).to_be_visible()
+                            page.get_by_role('button',name='Devices',exact=True).click()
+                            expect(device_row.get_by_text('Update pending')).to_be_visible(timeout=10000)
+                            device.poll(pipeline)
+                            expect(device_row.get_by_text('Up to date')).to_be_visible(timeout=12000)
+                            print('PASS: student edit invalidates and refreshes device gallery')
+
+                            page.get_by_role('button',name='Sessions',exact=True).click()
+                            page.get_by_label('Lesson title').fill('Integration Lesson')
+                            page.get_by_label('Grade or class').fill('Test Class')
+                            page.get_by_role('button',name='Open session now').click()
+                            lesson=page.locator('.lesson-card')
+                            expect(lesson.get_by_role('heading',name='Integration Lesson')).to_be_visible(timeout=10000)
+                            alice=lesson.get_by_role('row',name=re.compile('Integration Alice Updated'))
+                            bob=lesson.get_by_role('row',name=re.compile('Integration Bob'))
+                            expect(alice.get_by_text('Pending',exact=True)).to_be_visible()
+                            device.poll(pipeline)
+                            face=types.SimpleNamespace(bbox=np.array([0,0,10,10]),det_score=.99)
+                            pipeline.engine.detect_faces=lambda _:[face]
+                            pipeline.engine.extract_embedding=lambda _:first
+                            pipeline.liveness.predict=lambda *_:LivenessResult(True,.99,'Real')
+                            result=pipeline.process_frame(np.zeros((10,10,3),dtype=np.uint8))[0]
+                            self.assertEqual(result.match.student_id,'s1')
+                            self.assertEqual(result.match.name,'Integration Alice Updated')
+                            self.assertTrue(device.queue_match(result))
+                            device.flush_events()
+                            expect(alice.get_by_text('Present',exact=True)).to_be_visible(timeout=12000)
+                            expect(bob.get_by_text('Pending',exact=True)).to_be_visible()
+                            page.get_by_role('button',name='Close session',exact=True).click()
+                            page.get_by_role('button',name='Confirm closure').click()
+                            expect(bob.get_by_text('Absent',exact=True)).to_be_visible(timeout=10000)
+                            print('PASS: Raspberry local match -> backend attendance -> browser Present/Absent')
+                            with backend.database() as db:
+                                self.assertEqual(db.execute('SELECT count(*) FROM device_attendance_events').fetchone()[0],1)
+                        finally:
+                            browser.close()
+            finally:
+                if process is not None:
+                    process.terminate()
+                    process.wait(timeout=10)
+                server.should_exit=True
+                thread.join(timeout=10)
+                listener.close()
+
+
+if __name__=='__main__':
+    unittest.main()
