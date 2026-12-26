@@ -111,6 +111,7 @@ class SystemTest(unittest.TestCase):
                             page.get_by_label('Password',exact=True).fill('system-test-password')
                             page.get_by_role('button',name='Sign in',exact=True).click()
                             expect(page.get_by_role('heading',name='Overview',exact=True)).to_be_visible(timeout=15000)
+                            expect(page.get_by_role('navigation').get_by_role('button',name='Camera',exact=True)).to_have_count(0)
                             expect(page.get_by_role('button',name='View live attendance')).to_have_count(0)
                             expect(page.get_by_role('button',name='View presentation attendance')).to_have_count(0)
                             page.get_by_role('button',name='Students',exact=True).click()
