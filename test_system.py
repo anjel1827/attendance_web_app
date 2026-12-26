@@ -14,6 +14,8 @@ import threading
 import time
 import types
 import unittest
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 from pathlib import Path
 from unittest.mock import patch
 
@@ -48,6 +50,9 @@ class SystemTest(unittest.TestCase):
             root = Path(directory)
             with patch.dict(os.environ, {'LIVETRACE_DB':str(root/'system.db'),
                                          'LIVETRACE_ADMIN_PASSWORD':'system-test-password',
+                                         'LIVETRACE_ADMIN_EMAIL':'admin',
+                                         'LIVETRACE_SCHOOL_TIMEZONE':'Africa/Cairo',
+                                         'LIVETRACE_LEGACY_TIMEZONE':'UTC',
                                          'LIVETRACE_PUBLIC_ORIGIN':''}):
                 spec = importlib.util.spec_from_file_location('system_backend', backend_dir/'api.py')
                 backend = importlib.util.module_from_spec(spec)
@@ -56,17 +61,18 @@ class SystemTest(unittest.TestCase):
             first = np.zeros(512,dtype=np.float32)
             first[0] = 1
             second = np.roll(first,1)
+            third = np.roll(first,2)
 
             # Keep actual enrollment decoding/validation/storage; replace only face inference.
             class SyntheticEngine:
                 def detect_faces(self, frame):
-                    return [first if frame.mean()<100 else second]
+                    mean=frame.mean()
+                    return [first if mean<100 else second if mean<180 else third]
                 def extract_embedding(self, face):
                     return face
             backend.load_model = lambda: types.SimpleNamespace(engine=SyntheticEngine())
             # Historical presentation data must not change the initial live view.
-            from datetime import datetime, timedelta
-            historical = (datetime.now() - timedelta(days=1)).isoformat()
+            historical = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat()
             with backend.database() as db:
                 db.execute('INSERT INTO students VALUES(?,?,?,?,?,1)', ('historical','Historical sample','DEMO-65638E27',None,historical[:10]))
                 db.execute('INSERT INTO lessons(title,grade,teacher,opened,closed,is_demo) VALUES(?,?,?,?,?,1)', ('Historical presentation','DEMO-65638E27','teacher',historical,historical))
@@ -99,7 +105,7 @@ class SystemTest(unittest.TestCase):
                     with sync_playwright() as playwright:
                         browser=playwright.chromium.launch(channel='msedge',headless=True)
                         try:
-                            page=browser.new_page()
+                            page=browser.new_page(timezone_id='Asia/Kolkata',locale='en-GB')
                             page.goto('http://127.0.0.1:3070')
                             page.get_by_label('Username',exact=True).fill('admin')
                             page.get_by_label('Password',exact=True).fill('system-test-password')
@@ -108,7 +114,7 @@ class SystemTest(unittest.TestCase):
                             expect(page.get_by_role('button',name='View live attendance')).to_have_count(0)
                             expect(page.get_by_role('button',name='View presentation attendance')).to_have_count(0)
                             page.get_by_role('button',name='Students',exact=True).click()
-                            for student_id,name,color in [('s1','Integration Alice',20),('s2','Integration Bob',200)]:
+                            for student_id,name,color in [('s1','Integration Alice',20),('s2','Integration Bob',200),('s3','Integration Charlie',120)]:
                                 page.get_by_label('Student ID',exact=True).fill(student_id)
                                 page.get_by_label('Full name',exact=True).fill(name)
                                 page.get_by_label('Grade',exact=True).fill('Test Class')
@@ -136,6 +142,7 @@ class SystemTest(unittest.TestCase):
 
                             page.get_by_role('button',name='Students',exact=True).click()
                             page.get_by_role('row',name=re.compile('Integration Alice')).get_by_role('button',name='Edit / photos').click()
+                            expect(page.get_by_role('heading',name='Edit student',exact=True)).to_be_visible(timeout=10000)
                             page.get_by_label('Full name',exact=True).fill('Integration Alice Updated')
                             page.get_by_role('button',name='Save student',exact=True).click()
                             expect(page.get_by_role('row',name=re.compile('Integration Alice Updated'))).to_be_visible()
@@ -145,14 +152,21 @@ class SystemTest(unittest.TestCase):
                             expect(device_row.get_by_text('Up to date')).to_be_visible(timeout=12000)
                             print('PASS: student edit invalidates and refreshes device gallery')
 
+                            page.get_by_role('button',name='Settings',exact=True).click()
+                            page.get_by_label('Lesson grace period (minutes)').fill('5')
+                            page.get_by_role('button',name='Save policy').click()
+                            expect(page.get_by_text('Attendance policy saved.',exact=True)).to_be_visible()
                             page.get_by_role('button',name='Sessions',exact=True).click()
                             page.get_by_label('Lesson title').fill('Integration Lesson')
                             page.get_by_label('Grade or class').fill('Test Class')
-                            page.get_by_role('button',name='Open session now').click()
                             lesson=page.locator('.lesson-card')
-                            expect(lesson.get_by_role('heading',name='Integration Lesson')).to_be_visible(timeout=10000)
+                            opened_at=datetime.now(timezone.utc)-timedelta(minutes=12)
+                            with patch.object(backend,'utc_now',return_value=opened_at):
+                                page.get_by_role('button',name='Open session now').click()
+                                expect(lesson.get_by_role('heading',name='Integration Lesson')).to_be_visible(timeout=10000)
                             alice=lesson.get_by_role('row',name=re.compile('Integration Alice Updated'))
                             bob=lesson.get_by_role('row',name=re.compile('Integration Bob'))
+                            charlie=lesson.get_by_role('row',name=re.compile('Integration Charlie'))
                             expect(alice.get_by_text('Pending',exact=True)).to_be_visible()
                             device.poll(pipeline)
                             face=types.SimpleNamespace(bbox=np.array([0,0,10,10]),det_score=.99)
@@ -162,22 +176,32 @@ class SystemTest(unittest.TestCase):
                             result=pipeline.process_frame(np.zeros((10,10,3),dtype=np.uint8))[0]
                             self.assertEqual(result.match.student_id,'s1')
                             self.assertEqual(result.match.name,'Integration Alice Updated')
-                            self.assertTrue(device.queue_match(result))
+                            alice_arrival=opened_at+timedelta(minutes=2)
+                            self.assertTrue(device.queue_match(result,detected_at=alice_arrival))
+                            pipeline.engine.extract_embedding=lambda _:second
+                            late_result=pipeline.process_frame(np.zeros((10,10,3),dtype=np.uint8))[0]
+                            self.assertEqual(late_result.match.student_id,'s3')
+                            self.assertTrue(device.queue_match(late_result))
                             device.flush_events()
                             expect(alice.get_by_text('Present',exact=True)).to_be_visible(timeout=12000)
+                            expect(charlie.get_by_text('Late',exact=True)).to_be_visible(timeout=12000)
+                            expected_local=alice_arrival.astimezone(ZoneInfo('Asia/Kolkata')).strftime('%H:%M:%S')
+                            expect(alice.get_by_role('cell',name=expected_local,exact=True)).to_be_visible()
                             expect(bob.get_by_text('Pending',exact=True)).to_be_visible()
                             page.get_by_role('button',name='Close session',exact=True).click()
                             page.get_by_role('button',name='Confirm closure').click()
                             expect(bob.get_by_text('Absent',exact=True)).to_be_visible(timeout=10000)
-                            print('PASS: Raspberry local match -> backend attendance -> browser Present/Absent')
+                            print('PASS: configurable grace, Present/Late/Absent and browser timezone conversion')
                             page.get_by_role('button',name='Overview',exact=True).click()
                             daily_register=page.locator('section.card').filter(has=page.get_by_role('heading',name='Daily register',exact=True))
                             daily_alice=daily_register.get_by_role('row',name=re.compile('Integration Alice Updated'))
                             expect(daily_alice.get_by_text('Present',exact=True)).to_be_visible(timeout=10000)
+                            expect(daily_alice.get_by_role('cell',name=expected_local,exact=True)).to_be_visible()
+                            expect(daily_register.get_by_role('row',name=re.compile('Integration Charlie')).get_by_text('Late',exact=True)).to_be_visible()
                             expect(daily_alice.get_by_role('button',name='Record today')).to_have_count(0)
                             print('PASS: Daily register reflects the same live attendance')
                             with backend.database() as db:
-                                self.assertEqual(db.execute('SELECT count(*) FROM device_attendance_events').fetchone()[0],1)
+                                self.assertEqual(db.execute('SELECT count(*) FROM device_attendance_events').fetchone()[0],2)
                         finally:
                             browser.close()
             finally:

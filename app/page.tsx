@@ -5,7 +5,7 @@ type Student = {id:string;name:string;grade:string;guardian:string|null;active:n
 type Role = 'admin'|'manager'|'teacher'|'student'|'parent';
 type Account = {username:string;role:Role;scope:string;subjects:string;enabled:number;protected?:boolean};
 const roleNames:Record<Role,string>={admin:'Administrator',manager:'Manager',teacher:'Teacher',student:'Student',parent:'Parent'};
-type Lesson = {id:number;title:string;grade:string;opened:string;closed:string|null;editable:boolean;
+type Lesson = {id:number;title:string;grade:string;opened:string;closed:string|null;editable:boolean;grace_minutes:number;
   students:{id:string;name:string;arrived:string|null;status:'Present'|'Late'|'Absent'|'Pending'}[]};
 type LessonList = {scope:string;subjects:string[];lessons:Lesson[]};
 type InviteDraft={id:string;name:string;role:'teacher'|'student';scope:string;subjects:string;email:string|null;status:string};
@@ -14,7 +14,29 @@ type CalendarDay={day:string;lessons:number;present:number;late:number;absent:nu
 type CameraDevice={id:number;name:string;grade:string;last_seen:string|null;synced_version:string|null;synced_at:string|null;sync_status:'not_synced'|'pending'|'synced'};
 const utcDay=(value:string)=>new Date(value+'T12:00:00Z');
 const dayKey=(value:Date)=>value.toISOString().slice(0,10);
-type Dashboard = {role:Role;username:string;day:string;today:string;cutoff:string;rows:Student[];history:{day:string;status:string;count:number}[];activity:{day:string;name:string;arrival:string;status:string}[]};
+type Dashboard = {role:Role;username:string;day:string;today:string;cutoff:string;lesson_grace_minutes:number;school_timezone:string;rows:Student[];history:{day:string;status:string;count:number}[];activity:{day:string;name:string;arrival:string;status:string}[]};
+
+function parseInstant(value:string):Date {
+  // The API sends offset-aware UTC. Older server timestamps without an offset were UTC.
+  return new Date(/(?:Z|[+-]\d{2}:\d{2})$/i.test(value)?value:value+'Z');
+}
+function localTime(value:string|null|undefined,seconds=false):string {
+  if(!value)return '—';
+  if(/^\d{2}:\d{2}(:\d{2})?$/.test(value))return value;
+  const instant=parseInstant(value);
+  if(Number.isNaN(instant.getTime()))return value;
+  return new Intl.DateTimeFormat(undefined,{hour:'2-digit',minute:'2-digit',...(seconds?{second:'2-digit'} as const:{}),hourCycle:'h23'}).format(instant);
+}
+function localDateTime(value:string|null|undefined):string {
+  if(!value)return '—';
+  const instant=parseInstant(value);
+  return Number.isNaN(instant.getTime())?value:new Intl.DateTimeFormat(undefined,{dateStyle:'medium',timeStyle:'short'}).format(instant);
+}
+function schoolDateFor(value:string,timeZone:string):string {
+  const parts=new Intl.DateTimeFormat('en',{year:'numeric',month:'2-digit',day:'2-digit',timeZone}).formatToParts(parseInstant(value));
+  const get=(type:string)=>parts.find(part=>part.type===type)?.value;
+  return `${get('year')}-${get('month')}-${get('day')}`;
+}
 
 async function api<T>(path:string, options?: RequestInit):Promise<T> {
   const response=await fetch('/api/'+path,options);
@@ -327,7 +349,7 @@ export default function Home() {
   const overviewCalendar=<>
     <div className="overview-metrics">
       <div className="card"><span>Lessons this month</span><strong>{monthly.lessons}</strong><small>{monthly.present+monthly.absent+monthly.pending} total records{monthly.pending?' · '+monthly.pending+' pending':''}</small></div>
-      <div className="card"><span>Present this month</span><strong>{monthly.present}</strong></div>
+      <div className="card"><span>Present this month</span><strong>{monthly.present}</strong>{monthly.late>0&&<small>Includes {monthly.late} late</small>}</div>
       <div className="card"><span>Absent this month</span><strong>{monthly.absent}</strong></div>
       <div className="card"><span>Attendance rate{monthly.pending>0?" (excludes pending)":""}</span><strong>{monthly.present+monthly.absent?Math.round(100*monthly.present/(monthly.present+monthly.absent))+'%':'—'}</strong></div>
     </div>
@@ -353,7 +375,7 @@ export default function Home() {
           const expanded=overviewLesson===item.id;
           return <div key={item.id}>
             <button className="overview-session" type="button" aria-expanded={expanded} onClick={()=>setOverviewLesson(expanded?null:item.id)}>
-              <span><strong>{item.title}</strong><small>{item.opened.slice(11,16)} · {item.grade}</small><small>{expanded?'Hide details ↑':'Show details ↓'}</small></span>
+              <span><strong>{item.title}</strong><small>{localTime(item.opened)} · {item.grade}</small><small>{expanded?'Hide details ↑':'Show details ↓'}</small></span>
               <span><small>{present} present</small>{late>0&&<small className="pill late">Incl. {late} late</small>}<small>{absent} absent</small>{pending>0&&<small>{pending} pending</small>}</span>
             </button>
             {expanded&&<div className="table-wrap"><table><thead><tr><th>Student ({item.students.length})</th><th>Status</th></tr></thead><tbody>{item.students.map(student=><tr key={student.id}><td>{student.name}</td><td><span className={'pill '+student.status.toLowerCase()}>{student.status}</span></td></tr>)}</tbody></table></div>}
@@ -369,6 +391,7 @@ export default function Home() {
     <main><header><div><p className="eyebrow">ATTENDANCE MANAGEMENT</p><h1>{tab}</h1></div>{tab==='Overview'&&<label>Attendance date<input type="date" value={data.day} onChange={event=>{const day=event.target.value;if(day)void run(()=>loadOverview(day));}}/></label>}</header>
     {notice&&<p className="notice" role="status">{notice}</p>}
     {liveRefreshError&&<p className="notice" role="status">Live refresh unavailable. Showing the last loaded data; retrying automatically.</p>}
+    {['Overview','Sessions','Devices'].includes(tab)&&<p>Times are shown in your device's timezone. Attendance dates use {data.school_timezone||'Africa/Cairo'}.</p>}
     {tab==='Overview'&&reports.length>0&&<section className="card subject-report">
       <h2>{data.role==='teacher'?'Class attendance · '+reports[0].grade:'Attendance by subject'}</h2>
       <p>All closed lessons · Select an absence count to see dates and start times.</p>
@@ -380,14 +403,14 @@ export default function Home() {
           <span>{present} present · {absent} absent · {present+absent?Math.round(100*present/(present+absent))+'% attendance':'No closed lessons'}</span></div>
           {person.subjects.length?<table><thead><tr><th>Subject</th><th>Lessons</th><th>Present</th><th>Absent</th></tr></thead>
           <tbody>{person.subjects.map(x=><tr key={x.title}><td>{x.title}</td><td>{x.present+x.absences.length}</td><td>{x.present}</td>
-          <td>{x.absences.length?<details><summary>{x.absences.length}</summary>{x.absences.map((date,i)=><button type="button" key={i} onClick={()=>run(async()=>{await loadOverview(date.slice(0,10));document.querySelector('.overview-day')?.scrollIntoView({block:'start'});})}>{date.replace('T',' ')}</button>)}</details>:0}</td></tr>)}</tbody></table>:<p>No subjects assigned.</p>}
+          <td>{x.absences.length?<details><summary>{x.absences.length}</summary>{x.absences.map((date,i)=><button type="button" key={i} onClick={()=>run(async()=>{await loadOverview(schoolDateFor(date,data.school_timezone||'Africa/Cairo'));document.querySelector('.overview-day')?.scrollIntoView({block:'start'});})}>{localDateTime(date)}</button>)}</details>:0}</td></tr>)}</tbody></table>:<p>No subjects assigned.</p>}
         </article>;
       })}
     </section>}
     {tab==='Overview'&&overviewCalendar}
     {tab==='Overview'&&(admin||data.role==='manager')&&<details className="card"><summary>Daily attendance check-ins</summary>{analytics}</details>}
     {((tab==='Overview'&&(admin||data.role==='manager'))||tab==='Students')&&<section className="card"><div className="section-head"><h2>{tab==='Students'?'Student directory':'Daily register'}</h2><input aria-label="Search records" placeholder="Search records" value={filter} onChange={event=>setFilter(event.target.value)}/><select aria-label="Filter by attendance status" value={statusFilter} onChange={event=>setStatusFilter(event.target.value)}><option value="">All statuses</option>{counts.map(({status})=><option key={status}>{status}</option>)}</select>{canExport&&tab==='Overview'&&<><a className="button" href={'/api/export?day='+data.day}>Excel</a><button type="button" onClick={()=>window.print()}>Print / PDF</button></>}</div>
-      <div className="table-wrap"><table><thead><tr><th>Student</th><th>ID</th><th>Grade</th><th>Arrival</th><th>Status</th>{showRegisterActions&&<th>Actions</th>}</tr></thead><tbody>{rows.map(row=><tr key={row.id}><td>{row.name}</td><td>{row.id}</td><td>{row.grade||'—'}</td><td>{row.arrival||'—'}</td><td><span className={'pill '+row.status.toLowerCase()}>{row.status}</span></td>{showRegisterActions&&<td className="row-actions">{row.active===1&&(tab==='Students'?<><button onClick={()=>run(async()=>{setPhotos(await api<number[]>('students/'+encodeURIComponent(row.id)+'/photos'));setEditing(row);})}>Edit / photos</button><button onClick={()=>{if(window.confirm('Archive this student and remove their face templates?'))void run(async()=>{await api('students/'+encodeURIComponent(row.id),{method:'DELETE'});await refresh();});}}>Archive</button></>:!row.arrival&&<button disabled={busy} onClick={()=>run(async()=>{const result=await api<{message:string}>('manual/'+encodeURIComponent(row.id),{method:'POST'});await refresh();setNotice(result.message);})}>Record today</button>)}</td>}</tr>)}{rows.length===0&&<tr><td colSpan={showRegisterActions?6:5}>{filter||statusFilter?'No records match these filters.':'No attendance records for this date.'}</td></tr>}</tbody></table></div></section>}
+      <div className="table-wrap"><table><thead><tr><th>Student</th><th>ID</th><th>Grade</th><th>Arrival</th><th>Status</th>{showRegisterActions&&<th>Actions</th>}</tr></thead><tbody>{rows.map(row=><tr key={row.id}><td>{row.name}</td><td>{row.id}</td><td>{row.grade||'—'}</td><td>{localTime(row.arrival,true)}</td><td><span className={'pill '+row.status.toLowerCase()}>{row.status}</span></td>{showRegisterActions&&<td className="row-actions">{row.active===1&&(tab==='Students'?<><button onClick={()=>run(async()=>{setPhotos(await api<number[]>('students/'+encodeURIComponent(row.id)+'/photos'));setEditing(row);})}>Edit / photos</button><button onClick={()=>{if(window.confirm('Archive this student and remove their face templates?'))void run(async()=>{await api('students/'+encodeURIComponent(row.id),{method:'DELETE'});await refresh();});}}>Archive</button></>:!row.arrival&&<button disabled={busy} onClick={()=>run(async()=>{const result=await api<{message:string}>('manual/'+encodeURIComponent(row.id),{method:'POST'});await refresh();setNotice(result.message);})}>Record today</button>)}</td>}</tr>)}{rows.length===0&&<tr><td colSpan={showRegisterActions?6:5}>{filter||statusFilter?'No records match these filters.':'No attendance records for this date.'}</td></tr>}</tbody></table></div></section>}
     {admin&&tab==='Students'&&<section className="card"><h2>{editing?'Edit student':'Register a student'}</h2><form key={editing?.id||'new'} onSubmit={event=>formAction(event,async fields=>{
       if(editing) await api('students/'+encodeURIComponent(editing.id),json('PATCH',Object.fromEntries(fields)));
       else await api('students',{method:'POST',body:fields});
@@ -428,7 +451,7 @@ export default function Home() {
         <button disabled={busy||(!admin&&!lessonList?.subjects.length)}>Open session now</button>
       </form>}
       {lessonList?.lessons.length?<label>Choose a lesson<select value={lessonId??''} onChange={event=>{setLessonCamera(false);setReady(false);setLessonFilter('');setLessonSearch('');setLessonId(Number(event.target.value));}}>
-        {lessonList.lessons.map(item=><option key={item.id} value={item.id}>{item.opened.slice(11,16)} · {item.title} · {item.grade} · {item.closed?'Closed':'Open'}</option>)}
+        {lessonList.lessons.map(item=><option key={item.id} value={item.id}>{localTime(item.opened)} · {item.title} · {item.grade} · {item.closed?'Closed':'Open'}</option>)}
       </select></label>:<p>No class sessions for this date.</p>}</section>
       <section className="card"><div className="section-head"><div><h2>Planned lessons</h2><p>Week 13 timetable · Scheduled entries have no attendance until a session is opened.</p></div><button type="button" disabled={busy} onClick={()=>openSession('2026-12-13')}>View Week 13</button></div>
       {planned.length?<div className="table-wrap"><table><thead><tr><th>Time</th><th>Class</th><th>Subject</th><th>Teacher</th>{canRecord&&<th>Session</th>}</tr></thead><tbody>
@@ -445,7 +468,7 @@ export default function Home() {
         {!totals.length&&<tr><td colSpan={7}>No closed lessons in this view.</td></tr>}
         </tbody>{totals.length>0&&<tfoot><tr><th colSpan={2}>Total attendance records</th><th>{sumTotals.lessons}</th><th>{sumTotals.present}</th><th>{sumTotals.late}</th><th>{sumTotals.absent}</th><th>{(100*sumTotals.present/sumTotals.lessons).toFixed(1)}%</th></tr></tfoot>}</table></div></section>
       {lesson&&<section className="card lesson-card"><div className="section-head lesson-head"><div><span className={'pill '+(lesson.closed?'absent':'present')}>{lesson.closed?'Closed':'Open'}</span><h2>{lesson.title}</h2>
-        <p>Class {lesson.grade} · Started {lesson.opened.slice(11,16)}{lesson.closed?' · Closed at '+lesson.closed.slice(11,16):''}</p></div>
+        <p>Class {lesson.grade} · Started {localTime(lesson.opened)}{lesson.closed?' · Closed at '+localTime(lesson.closed):''} · Late after {lesson.grace_minutes??10} min</p></div>
         {lesson.editable&&!lesson.closed&&<div className="row-actions"><button type="button" disabled={busy} onClick={()=>{setReady(false);setLessonCamera(!lessonCamera);}}>{lessonCamera?'Hide camera':'Browser camera (fallback)'}</button><button className="close-lesson" type="button" disabled={busy} onClick={()=>setCloseConfirmation(lesson.id)}>Close session</button></div>}
       </div>
       {!lesson.closed&&<p role="status">Paired Raspberry Pi cameras for this class can check students in automatically. Attendance updates every 5 seconds.</p>}
@@ -463,14 +486,14 @@ export default function Home() {
           await refreshLessons(data.day);setNotice(result.message);
         })}>Check in to this lesson</button>
       </div></div>}
-      <div className="stats">{['Present','Absent','Pending'].map(status=><div className={'card stat '+status.toLowerCase()} key={status}><span>{status}</span><strong>{lesson.students.filter(student=>student.status===status).length}</strong></div>)}</div>
+      <div className="stats">{['Present','Late','Absent','Pending'].map(status=><div className={'card stat '+status.toLowerCase()} key={status}><span>{status}</span><strong>{lesson.students.filter(student=>student.status===status).length}</strong></div>)}</div>
       <div className="section-head lesson-tools">
         <input aria-label="Search lesson students" placeholder="Search student name or ID" value={lessonSearch} onChange={event=>setLessonSearch(event.target.value)}/>
-        <select aria-label="Lesson attendance status" value={lessonFilter} onChange={event=>setLessonFilter(event.target.value)}><option value="">All statuses</option><option>Present</option><option>Absent</option><option>Pending</option></select>
+        <select aria-label="Lesson attendance status" value={lessonFilter} onChange={event=>setLessonFilter(event.target.value)}><option value="">All statuses</option><option>Present</option><option>Late</option><option>Absent</option><option>Pending</option></select>
         {canExport&&<a className="button" href={'/api/lessons/'+lesson.id+'/export'}>Export lesson</a>}
       </div>
       <div className="table-wrap"><table><thead><tr><th>Student</th><th>Arrival</th><th>Status</th>{lesson.editable&&!lesson.closed&&<th>Action</th>}</tr></thead><tbody>
-      {lessonRows.map(student=><tr key={student.id}><td>{student.name}</td><td>{student.arrived?.slice(11,19)||'—'}</td><td><span className={'pill '+student.status.toLowerCase()}>{student.status}</span></td>
+      {lessonRows.map(student=><tr key={student.id}><td>{student.name}</td><td>{localTime(student.arrived,true)}</td><td><span className={'pill '+student.status.toLowerCase()}>{student.status}</span></td>
       {lesson.editable&&!lesson.closed&&<td>{!student.arrived&&<button disabled={busy} onClick={()=>run(async()=>{
         await api('lessons/'+lesson.id+'/students/'+encodeURIComponent(student.id),{method:'POST'});await refreshLessons(data.day);
       })}>Mark present</button>}{student.arrived&&<button className="close-lesson" disabled={busy} onClick={()=>run(async()=>{
@@ -487,7 +510,7 @@ export default function Home() {
       <label>Exact class<input name="grade" maxLength={40} required/></label><button disabled={busy}>Pair camera</button></form>
       {pairToken&&<><label>One-time setup token<input readOnly value={pairToken} onFocus={event=>event.target.select()}/></label><p>Set <code>LIVETRACE_DEVICE_TOKEN</code> to this token and <code>LIVETRACE_BACKEND_URL</code> to the reachable backend URL in the Pi's .env file.</p></>}
       <div className="table-wrap"><table><thead><tr><th>Device</th><th>Class</th><th>Last contact</th><th>Face templates</th><th>Last sync</th><th>Access</th></tr></thead><tbody>
-      {devices.map(device=><tr key={device.id}><td>{device.name}</td><td>{device.grade}</td><td>{device.last_seen?.replace('T',' ').slice(0,19)||'Never connected'}</td><td><span className={'pill '+(device.sync_status==='synced'?'present':'pending')}>{device.sync_status==='synced'?'Up to date':device.sync_status==='pending'?'Update pending':'Not synced yet'}</span></td><td>{device.synced_at?.replace('T',' ').slice(0,19)||'—'}</td><td>
+      {devices.map(device=><tr key={device.id}><td>{device.name}</td><td>{device.grade}</td><td>{device.last_seen?localDateTime(device.last_seen):'Never connected'}</td><td><span className={'pill '+(device.sync_status==='synced'?'present':'pending')}>{device.sync_status==='synced'?'Up to date':device.sync_status==='pending'?'Update pending':'Not synced yet'}</span></td><td>{localDateTime(device.synced_at)}</td><td>
       <button disabled={busy} onClick={()=>{if(window.confirm('Revoke access for this camera?'))void run(async()=>{
         await api('camera-devices/'+device.id,{method:'DELETE'});setDevices(await api<typeof devices>('camera-devices'));
       });}}>Revoke</button></td></tr>)}{!devices.length&&<tr><td colSpan={6}>No paired cameras yet.</td></tr>}</tbody></table></div></section>}
@@ -547,7 +570,7 @@ export default function Home() {
         {!accounts.some(user=>(!accountRole||user.role===accountRole)&&user.username.includes(accountSearch.trim().toLowerCase()))&&<p>No accounts match these filters.</p>}
       </section>
     </>}
-    {admin&&tab==='Settings'&&<section className="card"><h2>Attendance policy</h2><p>Arrivals after the cutoff are late. Missing arrivals show as absent after 15:00 on the server’s local clock.</p><form onSubmit={event=>formAction(event,async fields=>{await api('settings',json('PUT',Object.fromEntries(fields)));await refresh();setNotice('Cutoff saved.');})}><label>Late cutoff<input type="time" name="cutoff" defaultValue={data.cutoff} required/></label><button disabled={busy}>Save policy</button></form></section>}
+    {admin&&tab==='Settings'&&<section className="card"><h2>Attendance policy</h2><p>Daily gate cutoff and calendar dates use {data.school_timezone||'Africa/Cairo'}. Lesson lateness is measured from the session's actual opening time. Changes to the grace period apply to newly opened sessions.</p><form onSubmit={event=>formAction(event,async fields=>{await api('settings',json('PUT',{cutoff:fields.get('cutoff'),lesson_grace_minutes:Number(fields.get('lesson_grace_minutes'))}));await refresh();setNotice('Attendance policy saved.');})}><label>Daily late cutoff<input type="time" name="cutoff" defaultValue={data.cutoff} required/></label><label>Lesson grace period (minutes)<input type="number" name="lesson_grace_minutes" min={0} max={180} step={1} defaultValue={data.lesson_grace_minutes??10} required/></label><button disabled={busy}>Save policy</button></form></section>}
     </main>
   </div>;
 }
