@@ -3,7 +3,7 @@ import { FormEvent, useEffect, useRef, useState } from 'react';
 
 type Student = {id:string;name:string;grade:string;guardian:string|null;active:number;arrival:string|null;status:string};
 type Role = 'admin'|'manager'|'teacher'|'student'|'parent';
-type Account = {username:string;role:Role;scope:string;subjects:string;enabled:number};
+type Account = {username:string;role:Role;scope:string;subjects:string;enabled:number;protected?:boolean};
 const roleNames:Record<Role,string>={admin:'Administrator',manager:'Manager',teacher:'Teacher',student:'Student',parent:'Parent'};
 type Lesson = {is_demo:boolean;id:number;title:string;grade:string;opened:string;closed:string|null;editable:boolean;
   students:{id:string;name:string;arrived:string|null;status:'Present'|'Late'|'Absent'|'Pending'}[]};
@@ -540,7 +540,7 @@ export default function Home() {
         <div className="table-wrap"><table><thead><tr><th>Account</th><th>Role</th><th>Status</th><th>Scope</th><th>Access controls</th></tr></thead><tbody>
         {accounts.filter(user=>(!accountRole||user.role===accountRole)&&user.username.includes(accountSearch.trim().toLowerCase())).map(user=><tr key={user.username}>
           <td>{user.username}</td><td>{roleNames[user.role]}</td><td><span className={'pill '+(user.enabled?'present':'absent')}>{user.enabled?'Active':'Disabled'}</span></td><td>{user.scope||'—'}{user.subjects&&<small> · {user.subjects.split('|').join(', ')}</small>}</td>
-          <td>{user.username==='admin'||user.username===data.username?'Protected':editingAccount===user.username?
+          <td>{(user.protected??user.username==='admin')||user.username===data.username?'Protected':editingAccount===user.username?
             <><AccountEditor key={user.username} user={user} busy={busy} save={value=>run(async()=>{
                 await api('accounts/'+encodeURIComponent(user.username),json('PATCH',value));
                 await refreshAccounts();setEditingAccount(null);setNotice('Account access updated.');
