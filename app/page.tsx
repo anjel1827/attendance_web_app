@@ -1,0 +1,513 @@
+'use client';
+import { FormEvent, useEffect, useRef, useState } from 'react';
+
+type Student = {id:string;name:string;grade:string;guardian:string|null;active:number;arrival:string|null;status:string};
+type Role = 'admin'|'manager'|'teacher'|'student'|'parent';
+type Account = {username:string;role:Role;scope:string;subjects:string;enabled:number};
+const roleNames:Record<Role,string>={admin:'Administrator',manager:'Manager',teacher:'Teacher',student:'Student',parent:'Parent'};
+type Lesson = {is_demo:boolean;id:number;title:string;grade:string;opened:string;closed:string|null;editable:boolean;
+  students:{id:string;name:string;arrived:string|null;status:'Present'|'Late'|'Absent'|'Pending'}[]};
+type LessonList = {scope:string;subjects:string[];lessons:Lesson[]};
+type InviteDraft={id:string;name:string;role:'teacher'|'student';scope:string;subjects:string;email:string|null;status:string};
+type LessonTotal={id:string;name:string;grade:string;lessons:number;present:number;late:number;absent:number};
+type CalendarDay={day:string;lessons:number;present:number;late:number;absent:number;pending:number};
+const utcDay=(value:string)=>new Date(value+'T12:00:00Z');
+const dayKey=(value:Date)=>value.toISOString().slice(0,10);
+type Dashboard = {demo_day:string|null;role:Role;username:string;day:string;today:string;cutoff:string;rows:Student[];history:{day:string;status:string;count:number}[];activity:{day:string;name:string;arrival:string;status:string}[]};
+
+async function api<T>(path:string, options?: RequestInit):Promise<T> {
+  const response=await fetch('/api/'+path,options);
+  const data=await response.json().catch(()=>({}));
+  if (!response.ok) throw new Error(typeof data.detail==='string' ? data.detail : 'Request failed ('+response.status+').');
+  return data;
+}
+function json(method:string, data:unknown):RequestInit {
+  return {method,headers:{'Content-Type':'application/json'},body:JSON.stringify(data)};
+}
+
+function displayClass(grade:string) { return grade==='DEMO - Presentation'?'Grade 12 Presentation':grade; }
+
+function AccountEditor({user,busy,save}:{user:Account;busy:boolean;save:(value:{role:Role;scope:string;subjects:string;enabled:boolean})=>void}) {
+  const [role,setRole]=useState(user.role);
+  const [scope,setScope]=useState(user.scope);
+  const [subjects,setSubjects]=useState(user.subjects.replaceAll("|",", "));
+  const [enabled,setEnabled]=useState(Boolean(user.enabled));
+  const needsScope=role==='teacher'||role==='student';
+  const changed=role!==user.role||scope!==user.scope||enabled!==Boolean(user.enabled)||subjects!==user.subjects.replaceAll("|",", ");
+  return <form className="account-editor" onSubmit={event=>{
+    event.preventDefault();
+    if(role==='admin'&&user.role!=='admin'&&!window.confirm('Grant this account full administrator access?'))return;
+    save({role,scope,subjects,enabled});
+  }}>
+    <label>Role<select value={role} onChange={event=>{setRole(event.target.value as Role);setScope('');setSubjects('');}}>
+      {(Object.keys(roleNames) as Role[]).map(option=><option key={option} value={option}>{roleNames[option]}</option>)}
+    </select></label>
+    {needsScope&&<label>{role==='teacher'?'Exact class or grade':'Student ID'}<input value={scope} onChange={event=>setScope(event.target.value)} required={enabled||role!==user.role} maxLength={100}/></label>}
+    {role==='teacher'&&<label>Subjects (comma separated)<input value={subjects} onChange={event=>setSubjects(event.target.value)} maxLength={400} required={enabled}/></label>}
+    <label className="toggle-label"><input type="checkbox" checked={enabled} onChange={event=>setEnabled(event.target.checked)}/> Account active</label>
+    <button disabled={busy||!changed}>Save changes</button>
+  </form>;
+}
+
+
+export default function Home() {
+  const [data,setData]=useState<Dashboard|null>(null);
+  const [windowDays,setWindowDays]=useState(7);
+  const [drafts,setDrafts]=useState<InviteDraft[]>([]);
+  const [totals,setTotals]=useState<LessonTotal[]>([]);
+  const [reports,setReports]=useState<{id:string;name:string;grade:string;subjects:{title:string;present:number;absences:string[]}[]}[]>([]);
+  const [draftSearch,setDraftSearch]=useState('');
+  const [calendar,setCalendar]=useState<CalendarDay[]>([]);
+  const [overviewLesson,setOverviewLesson]=useState<number|null>(null);
+  const [planned,setPlanned]=useState<{grade:string;periods:string;title:string;teacher:string;start:string;end:string}[]>([]);
+  const [studentOptions,setStudentOptions]=useState<Student[]>([]);
+  const [timetable,setTimetable]=useState<Record<string,string[][]>>({});
+  const [tableGrade,setTableGrade]=useState('');
+  const [lessonList,setLessonList]=useState<LessonList|null>(null);
+  const [lessonFilter,setLessonFilter]=useState('');
+  const [lessonSearch,setLessonSearch]=useState('');
+  const [lessonId,setLessonId]=useState<number|null>(null);
+  const [statusFilter,setStatusFilter]=useState('');
+  const [resetToken,setResetToken]=useState('');
+  const [forgot,setForgot]=useState(false);
+  const [inviteToken,setInviteToken]=useState('');
+  const [inviteInfo,setInviteInfo]=useState<{email:string;role:Role}|null>(null);
+  const [inviteError,setInviteError]=useState('');
+  const [devices,setDevices]=useState<{id:number;name:string;grade:string;last_seen:string|null}[]>([]);
+  const [pairToken,setPairToken]=useState('');
+  const [accountSearch,setAccountSearch]=useState('');
+  const [accountRole,setAccountRole]=useState('');
+  const [editingAccount,setEditingAccount]=useState<string|null>(null);
+  const [accounts,setAccounts]=useState<Account[]>([]);
+  const [inviteRole,setInviteRole]=useState<Role>('parent');
+  const [photos,setPhotos]=useState<number[]>([]);
+  const [loading,setLoading]=useState(true);
+  const [busy,setBusy]=useState(false);
+  const [notice,setNotice]=useState('');
+  const [tab,setTab]=useState('Overview');
+  const [filter,setFilter]=useState('');
+  const [editing,setEditing]=useState<Student|null>(null);
+  const [closeConfirmation,setCloseConfirmation]=useState<number|null>(null);
+  const [lessonCamera,setLessonCamera]=useState(false);
+  const [ready,setReady]=useState(false);
+  const video=useRef<HTMLVideoElement>(null);
+  const stream=useRef<MediaStream|null>(null);
+
+  async function refresh(day?:string) {
+    setData(await api<Dashboard>('dashboard'+(day?'?day='+encodeURIComponent(day):'')));
+  }
+  const [demo,setDemo]=useState(false);
+  async function loadOverview(day:string,mode=demo) {
+    const encoded=encodeURIComponent(day);
+    const [byDate,sessions,monthRows,report]=await Promise.all([
+      api<Dashboard>('dashboard?day='+encoded),
+      api<LessonList>('lessons?day='+encoded+'&demo='+mode),
+      api<CalendarDay[]>('attendance-calendar?month='+encoded+'&demo='+mode),
+      api<typeof reports>('subject-report?demo='+mode),
+    ]);
+    setData(byDate);setLessonList(sessions);setCalendar(monthRows);setOverviewLesson(null);
+    setDemo(mode);setReports(report);setTab('Overview');
+  }
+  async function loadPortal() {
+    const current=await api<Dashboard>('dashboard');
+    await loadOverview(current.demo_day||current.day,!!current.demo_day);
+  }
+  useEffect(()=>{
+    const readInvitation = () => {
+      const params=new URLSearchParams(window.location.hash.slice(1));
+      setInviteToken(params.get('invite') || '');
+      setResetToken(params.get('reset') || '');
+    };
+    readInvitation();
+    window.addEventListener('hashchange', readInvitation);
+    loadPortal().catch(error=>{if(error.message!=='Please sign in.') setNotice(error.message);}).finally(()=>setLoading(false));
+    return () => window.removeEventListener('hashchange', readInvitation);
+  },[]);
+  useEffect(()=>{
+    setInviteInfo(null);
+    setInviteError('');
+    if(!inviteToken)return;
+    let current=true;
+    api<{email:string;role:Role}>('activation-info',json('POST',{token:inviteToken}))
+      .then(info=>{if(current)setInviteInfo(info);})
+      .catch(error=>{if(current)setInviteError(error.message);});
+    return ()=>{current=false;};
+  },[inviteToken]);
+  useEffect(()=>()=>{stream.current?.getTracks().forEach(track=>track.stop());stream.current=null;},[tab, lessonCamera, lessonId]);
+
+  async function run(action:()=>Promise<void>) {
+    setBusy(true);
+    setNotice('');
+    try { await action(); } catch(error) { setNotice(error instanceof Error ? error.message : 'Request failed.'); }
+    finally { setBusy(false); }
+  }
+  function formAction(event:FormEvent<HTMLFormElement>, action:(form:FormData)=>Promise<void>) {
+    event.preventDefault();
+    const form=new FormData(event.currentTarget);
+    void run(()=>action(form));
+  }
+  async function camera() {
+    await run(async()=>{
+      if(stream.current) return;
+      stream.current=await navigator.mediaDevices.getUserMedia({video:true,audio:false});
+      if(!video.current) {stream.current.getTracks().forEach(track=>track.stop());stream.current=null;return;}
+      video.current.srcObject=stream.current;
+      await video.current.play();
+      setReady(true);
+    });
+  }
+  function snapshot() {
+    const source=video.current;
+    if(!source?.videoWidth) throw new Error('Enable the camera first.');
+    const image=document.createElement('canvas');
+    image.width=Math.min(960,source.videoWidth);
+    image.height=Math.round(source.videoHeight*image.width/source.videoWidth);
+    image.getContext('2d')?.drawImage(source,0,0,image.width,image.height);
+    return image;
+  }
+  if(loading) return <main className="sign"><p>Loading Live Trace…</p></main>;
+  if(resetToken) return <main className="sign"><section className="card"><p className="brand">LIVE TRACE</p><h1>Choose a new password</h1>
+      <form onSubmit={event=>formAction(event,async fields=>{
+        await api('password-reset/complete',json('POST',{...Object.fromEntries(fields),token:resetToken}));
+        window.history.replaceState(null,'',window.location.pathname);
+        setResetToken('');setForgot(false);setNotice('Password changed. Sign in again.');
+      })}><label>Email<input type="email" name="username" required/></label><label>New password<input type="password" name="password" minLength={10} autoComplete="new-password" required/></label><button disabled={busy}>Reset password</button></form>
+      <p role="status">{notice}</p></section></main>;
+  if(!data && forgot) return <main className="sign"><section className="card"><p className="brand">LIVE TRACE</p><h1>Reset your password</h1><p>Enter the email associated with your account.</p>
+      <form onSubmit={event=>formAction(event,async fields=>{
+        await api('password-reset',json('POST',Object.fromEntries(fields)));
+        setNotice('If this account can be reset, a link will arrive by email.');
+      })}><label>Email<input type="email" name="email" required/></label><button disabled={busy}>Send reset link</button></form>
+      <button className="text-button" onClick={()=>{setForgot(false);setNotice('');}}>Back to sign in</button><p role="status">{notice}</p></section></main>;
+  if(inviteToken) return <main className="sign"><section className="card"><p className="brand">LIVE TRACE</p><h1>Activate your account</h1>
+    {inviteError?<p role="alert">{inviteError} Ask your administrator for a new link.</p>:!inviteInfo?<p role="status">Checking your invitation…</p>:<>
+      <p>Choose a password for your {roleNames[inviteInfo.role].toLowerCase()} account.</p>
+      <form onSubmit={event=>formAction(event,async fields=>{
+        const password=fields.get('password');
+        await api('activate',json('POST',{username:inviteInfo.email,password,token:inviteToken}));
+        window.history.replaceState(null,'',window.location.pathname);
+        setInviteToken('');
+        try {
+          await api('login',json('POST',{username:inviteInfo.email,password}));
+          await loadPortal();
+        } catch {
+          setData(null);
+          setNotice('Your account is activated. Sign in with your email and new password.');
+        }
+      })}><label>Invited email<input name="username" type="email" value={inviteInfo.email} readOnly autoComplete="username"/></label>
+      <label>New password<input name="password" type="password" minLength={10} autoComplete="new-password" required/></label>
+      <button disabled={busy}>{busy?'Activating…':'Activate and sign in'}</button></form>
+    </>}
+    <p role="status">{notice}</p></section></main>;
+  if(!data) return <main className="sign"><section className="card"><p className="brand">LIVE TRACE</p><h1>Attendance portal</h1><p>Sign in to your school account.</p><form onSubmit={event=>formAction(event,async fields=>{
+    await api('login',json('POST',Object.fromEntries(fields)));
+    await loadPortal();
+  })}><label>Username<input name="username" autoComplete="username" required/></label><label>Password<input name="password" type="password" autoComplete="current-password" required/></label><button disabled={busy}>{busy?"Signing in…":"Sign in"}</button></form><button className="text-button" onClick={()=>{setForgot(true);setNotice('');}}>Forgot password?</button><p role="status">{notice}</p></section></main>;
+
+  const admin=data.role==='admin';
+  const canRecord=admin||data.role==='teacher';
+  const canExport=canRecord||data.role==='manager';
+  const showRegisterActions=admin&&(tab==='Students'||data.day===data.today);
+  async function refreshAccounts() { setAccounts(await api<Account[]>('accounts')); }
+  async function refreshDrafts() { setDrafts(await api<InviteDraft[]>('invite-drafts')); }
+  async function refreshTotals() {
+    setTotals(await api<LessonTotal[]>('lesson-totals?demo='+demo));
+  }
+  const rows=data.rows.filter(row=>
+    (!statusFilter||row.status===statusFilter)&&[row.id,row.name,row.grade,row.status].join(' ').toLowerCase().includes(filter.trim().toLowerCase())
+  );
+  const counts=['Present','Late','Absent','Pending'].map(status=>({status,count:data.rows.filter(row=>row.status===status).length}));
+  const checkedIn=counts[0].count+counts[1].count;
+  const attendanceRate=data.rows.length ? Math.round(100*checkedIn/data.rows.length)+'%' : '—';
+  const onTimeRate=checkedIn ? Math.round(100*counts[0].count/checkedIn)+'%' : '—';
+  const dateLabel=new Intl.DateTimeFormat('en',{month:'short',day:'numeric',timeZone:'UTC'});
+  const longDate=new Intl.DateTimeFormat('en',{weekday:'long',month:'long',day:'numeric',year:'numeric',timeZone:'UTC'});
+  const shownDate=longDate.format(new Date(data.day+'T12:00:00Z'));
+  const trend=Array.from({length:windowDays},(_,i)=>{
+    const point=new Date(data.day+'T12:00:00Z');
+    point.setUTCDate(point.getUTCDate()+i-windowDays+1);
+    const day=point.toISOString().slice(0,10);
+    const events=data.history.filter(h=>h.day===day);
+    const present=events.find(h=>h.status==='Present')?.count||0;
+    const late=events.find(h=>h.status==='Late')?.count||0;
+    return {day,label:dateLabel.format(point),present,late,total:present+late};
+  });
+  const peak=Math.max(1,...trend.map(point=>point.total));
+  const periodTotal=trend.reduce((total,point)=>total+point.total,0);
+  const refreshLessons=async(day:string)=>{
+    const [result,scheduled]=await Promise.all([api<LessonList>('lessons?day='+encodeURIComponent(day)+'&demo='+demo),api<typeof planned>('planned-lessons?day='+encodeURIComponent(day))]);
+    setPlanned(scheduled);
+    setLessonList(result);
+    setLessonId(current=>result.lessons.some(lesson=>lesson.id===current)?current:result.lessons[0]?.id??null);
+  };
+  const sumTotals=totals.reduce((total,row)=>({lessons:total.lessons+row.lessons,present:total.present+row.present,late:total.late+row.late,absent:total.absent+row.absent}),{lessons:0,present:0,late:0,absent:0});
+  const lesson=lessonList?.lessons.find(item=>item.id===lessonId);
+  const lessonRows=(lesson?.students||[]).filter(student=>
+    (!lessonFilter||student.status===lessonFilter)&&
+    (student.name+' '+student.id).toLowerCase().includes(lessonSearch.trim().toLowerCase())
+  );
+  const openSession=(day:string)=>run(async()=>{
+    setLessonCamera(false);setReady(false);await Promise.all([refresh(day),refreshLessons(day),refreshTotals()]);setTab('Sessions');
+  });
+  const analytics=<section className="card attendance-chart">
+    <div className="section-head"><div><h2>Daily check-in activity</h2><p>{dateLabel.format(new Date(trend[0].day+'T12:00:00Z'))} – {dateLabel.format(new Date(data.day+'T12:00:00Z'))} · {periodTotal} check-ins</p></div>
+      <label>Period<select value={windowDays} onChange={event=>setWindowDays(Number(event.target.value))}><option value={7}>7 days</option><option value={14}>14 days</option><option value={30}>30 days</option></select></label></div>
+    <div className="chart-metrics"><div><small>Checked in · selected date</small><strong>{checkedIn} / {data.rows.length}</strong></div><div><small>Attendance · selected date</small><strong>{attendanceRate}</strong></div><div><small>On time · among arrivals</small><strong>{onTimeRate}</strong></div></div>
+    <div className="chart-key"><span><i/>On time</span><span><i/>Late</span></div>
+    <div className="timeline" style={{gridTemplateColumns:'repeat('+windowDays+', minmax(48px, 1fr))'}}>
+      {trend.map(point=><button type="button" key={point.day} aria-current={point.day===data.day?'date':undefined} aria-label={point.label+': '+point.present+' on time, '+point.late+' late. Open class sessions.'} onClick={()=>openSession(point.day)}>
+        <span>{point.total||'–'}</span><span className="bar-track"><span className="bar-late" style={{height:point.late/peak*100+'%'}}/><span className="bar-present" style={{height:point.present/peak*100+'%'}}/></span><small>{point.label}</small>
+      </button>)}
+    </div>
+    <p className="chart-note">{periodTotal ? 'Select a day to see its class sessions.' : 'No check-ins in this period. Select a day to see its class sessions.'}</p>
+  </section>;
+  const monthStart=utcDay(data.day);
+  monthStart.setUTCDate(1);
+  const firstCell=new Date(monthStart);
+  firstCell.setUTCDate(1-monthStart.getUTCDay());
+  const lastDay=new Date(monthStart);
+  lastDay.setUTCMonth(lastDay.getUTCMonth()+1,0);
+  const cellCount=Math.ceil((lastDay.getUTCDate()+monthStart.getUTCDay())/7)*7;
+  const calendarCells=Array.from({length:cellCount},(_,index)=>{
+    const cell=new Date(firstCell);
+    cell.setUTCDate(firstCell.getUTCDate()+index);
+    return {day:dayKey(cell),number:cell.getUTCDate(),sameMonth:cell.getUTCMonth()===monthStart.getUTCMonth()};
+  });
+  const monthly=calendar.reduce((total,day)=>({lessons:total.lessons+day.lessons,present:total.present+day.present,late:total.late+day.late,absent:total.absent+day.absent,pending:total.pending+day.pending}),{lessons:0,present:0,late:0,absent:0,pending:0});
+  const selectedDay=calendar.find(day=>day.day===data.day);
+  const dayLessons=(lessonList?.lessons||[]);
+  const breakdown=(d:CalendarDay)=>d.lessons+(d.lessons===1?' lesson':' lessons')+' · '+d.present+' present'+(d.late?' (includes '+d.late+' late)':'')+' · '+d.absent+' absent'+(d.pending?' · '+d.pending+' pending':'');
+  const changeMonth=(offset:number)=>{
+    const date=new Date(monthStart);
+    date.setUTCMonth(date.getUTCMonth()+offset);
+    void run(()=>loadOverview(dayKey(date)));
+  };
+  const overviewCalendar=<>
+    <div className="overview-metrics">
+      <div className="card"><span>Lessons this month</span><strong>{monthly.lessons}</strong><small>{monthly.present+monthly.absent+monthly.pending} total records{monthly.pending?' · '+monthly.pending+' pending':''}</small></div>
+      <div className="card"><span>Present this month</span><strong>{monthly.present}</strong>{demo&&<small>Includes {monthly.late} late</small>}</div>
+      <div className="card"><span>Absent this month</span><strong>{monthly.absent}</strong></div>
+      <div className="card"><span>Attendance rate{monthly.pending>0?" (excludes pending)":""}</span><strong>{monthly.present+monthly.absent?Math.round(100*monthly.present/(monthly.present+monthly.absent))+'%':'—'}</strong></div>
+    </div>
+    <div className="overview-grid">
+      <section className="card overview-calendar">
+        <h2>Attendance calendar</h2>
+
+        <div className="month-nav"><button type="button" aria-label="Previous month" disabled={busy} onClick={()=>changeMonth(-1)}>‹</button>
+          <strong>{new Intl.DateTimeFormat('en',{month:'long',year:'numeric',timeZone:'UTC'}).format(monthStart)}</strong>
+          <button type="button" aria-label="Next month" disabled={busy} onClick={()=>changeMonth(1)}>›</button>
+          <button type="button" disabled={busy} onClick={()=>run(()=>loadOverview(data.today))}>Today</button></div>
+        <div className="month-grid">{['Sun','Mon','Tue','Wed','Thu','Fri','Sat'].map(day=><span className="weekday" key={day}>{day}</span>)}
+          {calendarCells.map(cell=>{if(!cell.sameMonth)return <span key={cell.day} aria-hidden="true"/>;const summary=calendar.find(day=>day.day===cell.day);return <button type="button" key={cell.day} disabled={busy} className={'calendar-cell'+(cell.day===data.day?' selected-day':'')} aria-pressed={cell.day===data.day} aria-label={longDate.format(utcDay(cell.day))+(summary?' · '+breakdown(summary):' · No lessons')} onClick={()=>run(()=>loadOverview(cell.day))}><strong>{cell.number}</strong>{summary&&<small>{summary.lessons} <span>{summary.lessons===1?'lesson':'lessons'}</span></small>}</button>;})}
+        </div>
+      </section>
+      <section className="card overview-day"><h2>{shownDate}</h2>
+        <p>{selectedDay?breakdown(selectedDay)+' · '+(selectedDay.present+selectedDay.absent+selectedDay.pending)+' total records':'No lessons recorded for this date.'}</p>
+        {dayLessons.map(item=>{
+          const late=item.students.filter(student=>student.status==='Late').length;
+          const present=item.students.filter(student=>student.status==='Present').length+late;
+          const absent=item.students.filter(student=>student.status==='Absent').length;
+          const pending=item.students.length-present-absent;
+          const expanded=overviewLesson===item.id;
+          return <div key={item.id}>
+            <button className="overview-session" type="button" aria-expanded={expanded} onClick={()=>setOverviewLesson(expanded?null:item.id)}>
+              <span><strong>{item.title}</strong><small>{item.opened.slice(11,16)} · {item.grade}</small><small>{expanded?'Hide details ↑':'Show details ↓'}</small></span>
+              <span><small>{present} present</small>{late>0&&<small className="pill late">Incl. {late} late</small>}<small>{absent} absent</small>{pending>0&&<small>{pending} pending</small>}</span>
+            </button>
+            {expanded&&<div className="table-wrap"><table><thead><tr><th>Student ({item.students.length})</th><th>Status</th></tr></thead><tbody>{item.students.map(student=><tr key={student.id}><td>{student.name}</td><td><span className={'pill '+student.status.toLowerCase()}>{student.status}</span></td></tr>)}</tbody></table></div>}
+          </div>;
+        })}
+      </section>
+    </div>
+  </>;
+  return <div className="shell">
+    <aside><p className="brand">LIVE TRACE</p><small>{roleNames[data.role]} portal</small><nav>
+      {(admin?['Overview','Students','Camera','Devices','Accounts','Sessions','Timetable','Settings']:data.role==='teacher'?['Overview','Sessions','Timetable']:['Overview','Sessions','Timetable']).map(item=><button key={item} className={tab===item?'selected':''} onClick={()=>{setTab(item);setLessonCamera(false);setFilter('');setStatusFilter('');setReady(false);setNotice('');setEditing(null);setPairToken('');if(item==='Overview')void run(()=>loadOverview(data.day));if(item==='Students')void run(()=>refresh());if(item==='Accounts')void run(async()=>{await Promise.all([refreshAccounts(),refreshDrafts()]);setStudentOptions((await api<Dashboard>('dashboard')).rows.filter(row=>row.active===1));});if(item==='Devices')void run(async()=>setDevices(await api<typeof devices>('camera-devices')));if(item==='Sessions')void run(async()=>{await Promise.all([refreshLessons(data.day),refreshTotals()]);});if(item==='Timetable')void run(async()=>{const result=await api<Record<string,string[][]>>('timetable');setTimetable(result);setTableGrade(Object.keys(result)[0]||'');});}}>{item}</button>)}
+    </nav><button className="signout" onClick={()=>run(async()=>{await api('logout',{method:'POST'});window.location.replace('/');})}>Sign out</button></aside>
+    <main><header><div><p className="eyebrow">ATTENDANCE MANAGEMENT</p><h1>{tab}</h1></div>{tab==='Overview'&&<label>Attendance date<input type="date" value={data.day} onChange={event=>{const day=event.target.value;if(day)void run(()=>loadOverview(day));}}/></label>}</header>
+    {notice&&<p className="notice" role="status">{notice}</p>}
+    {(tab==='Overview'||tab==='Sessions')&&data.demo_day&&<section className="card section-head">
+      <strong>{demo?'Presentation attendance · Simulated records':'Live attendance'}</strong>
+      <button type="button" disabled={busy} onClick={()=>run(()=>loadOverview(demo?data.today:data.demo_day!,!demo))}>{demo?'View live attendance':'View presentation attendance'}</button>
+    </section>}
+    {tab==='Overview'&&reports.length>0&&<section className="card subject-report">
+      <h2>{data.role==='teacher'?'Class attendance · '+reports[0].grade:'Attendance by subject'}</h2>
+      <p>All closed lessons · Select an absence count to see dates and start times.</p>
+      {reports.map(person=>{
+        const present=person.subjects.reduce((n,x)=>n+x.present,0);
+        const absent=person.subjects.reduce((n,x)=>n+x.absences.length,0);
+        return <article key={person.id}>
+          <div className="report-heading"><strong>{person.name} · {person.grade}</strong>
+          <span>{present} present · {absent} absent · {present+absent?Math.round(100*present/(present+absent))+'% attendance':'No closed lessons'}</span></div>
+          {person.subjects.length?<table><thead><tr><th>Subject</th><th>Lessons</th><th>Present</th><th>Absent</th></tr></thead>
+          <tbody>{person.subjects.map(x=><tr key={x.title}><td>{x.title}</td><td>{x.present+x.absences.length}</td><td>{x.present}</td>
+          <td>{x.absences.length?<details><summary>{x.absences.length}</summary>{x.absences.map((date,i)=><button type="button" key={i} onClick={()=>run(async()=>{await loadOverview(date.slice(0,10));document.querySelector('.overview-day')?.scrollIntoView({block:'start'});})}>{date.replace('T',' ')}</button>)}</details>:0}</td></tr>)}</tbody></table>:<p>No subjects assigned.</p>}
+        </article>;
+      })}
+    </section>}
+    {tab==='Overview'&&overviewCalendar}
+    {tab==='Overview'&&!demo&&(admin||data.role==='manager')&&<details className="card"><summary>Daily gate check-ins</summary>{analytics}</details>}
+    {((tab==='Overview'&&!demo&&(admin||data.role==='manager'))||tab==='Students')&&<section className="card"><div className="section-head"><h2>{tab==='Students'?'Student directory':'Daily register'}</h2><input aria-label="Search records" placeholder="Search records" value={filter} onChange={event=>setFilter(event.target.value)}/><select aria-label="Filter by attendance status" value={statusFilter} onChange={event=>setStatusFilter(event.target.value)}><option value="">All statuses</option>{counts.map(({status})=><option key={status}>{status}</option>)}</select>{canExport&&tab==='Overview'&&<><a className="button" href={'/api/export?day='+data.day}>Excel</a><button type="button" onClick={()=>window.print()}>Print / PDF</button></>}</div>
+      <div className="table-wrap"><table><thead><tr><th>Student</th><th>ID</th><th>Grade</th><th>Arrival</th><th>Status</th>{showRegisterActions&&<th>Actions</th>}</tr></thead><tbody>{rows.map(row=><tr key={row.id}><td>{row.name}</td><td>{row.id}</td><td>{row.grade||'—'}</td><td>{row.arrival||'—'}</td><td><span className={'pill '+row.status.toLowerCase()}>{row.status}</span></td>{showRegisterActions&&<td className="row-actions">{row.active===1&&(tab==='Students'?<><button onClick={()=>run(async()=>{setPhotos(await api<number[]>('students/'+encodeURIComponent(row.id)+'/photos'));setEditing(row);})}>Edit / photos</button><button onClick={()=>{if(window.confirm('Archive this student and remove their face templates?'))void run(async()=>{await api('students/'+encodeURIComponent(row.id),{method:'DELETE'});await refresh();});}}>Archive</button></>:!row.arrival&&<button disabled={busy} onClick={()=>run(async()=>{const result=await api<{message:string}>('manual/'+encodeURIComponent(row.id),{method:'POST'});await refresh();setNotice(result.message);})}>Record today</button>)}</td>}</tr>)}{rows.length===0&&<tr><td colSpan={showRegisterActions?6:5}>{filter||statusFilter?'No records match these filters.':'No attendance records for this date.'}</td></tr>}</tbody></table></div></section>}
+    {admin&&tab==='Students'&&<section className="card"><h2>{editing?'Edit student':'Register a student'}</h2><form key={editing?.id||'new'} onSubmit={event=>formAction(event,async fields=>{
+      if(editing) await api('students/'+encodeURIComponent(editing.id),json('PATCH',Object.fromEntries(fields)));
+      else await api('students',{method:'POST',body:fields});
+      setEditing(null);await refresh();setNotice('Student saved.');
+    })}>
+      {!editing&&<label>Student ID<input name="id" maxLength={40} required/></label>}
+      <label>Full name<input name="name" defaultValue={editing?.name} required/></label>
+      <label>Grade<input name="grade" defaultValue={editing?.grade}/></label>
+      <label>Parent username<input name="guardian" defaultValue={editing?.guardian||''}/></label>
+      {!editing&&<label>Face photos (1–10)<input type="file" name="photos" accept="image/*" capture="user" multiple required/></label>}
+      <button disabled={busy}>Save student</button>{editing&&<button type="button" onClick={()=>setEditing(null)}>Cancel</button>}
+    </form></section>}
+    {admin&&tab==='Camera'&&<section className="card"><h2>Face check-in</h2><video ref={video} autoPlay playsInline muted/><div className="row-actions"><button disabled={busy||ready} onClick={camera}>Enable camera</button><button disabled={busy||!ready} onClick={()=>run(async()=>{const result=await api<{message:string}>('check-in',json('POST',{image:snapshot().toDataURL('image/jpeg',0.85)}));await refresh();setNotice(result.message);})}>Check in</button></div></section>}
+    {admin&&tab==='Students'&&editing&&<section className="card"><h2>Enrolled photos for {editing.name}</h2><p>New photos are used for recognition immediately. Refresh rebuilds this student's face templates from their saved photos.</p>
+      {photos.length>0&&<button type="button" disabled={busy} onClick={()=>run(async()=>{
+        const result=await api<{count:number}>('students/'+encodeURIComponent(editing.id)+'/refresh-face',{method:'POST'});
+        setNotice(result.count+' face template(s) refreshed.');
+      })}>Refresh face templates</button>}
+      <div className="photo-grid">{photos.map(id=><img key={id} src={'/api/photos/'+id} alt="Enrolled face photo"/>)}</div>
+      {photos.length===0&&<p>No photo previews saved yet.</p>}
+      <form onSubmit={event=>formAction(event,async fields=>{
+        const path='students/'+encodeURIComponent(editing.id)+'/photos';
+        await api(path,{method:'POST',body:fields});
+        setPhotos(await api<number[]>(path));setNotice('Photos added.');
+      })}><label>Add more photos (1–10 per upload)<input type="file" name="photos" accept="image/*" multiple required/></label><button disabled={busy}>Upload photos</button></form>
+    </section>}
+    {tab==='Sessions'&&<>
+      <section className="card"><div className="section-head"><div><h2>Class sessions</h2><p>{shownDate}</p></div>
+      <label>Session date<input type="date" value={data.day} onChange={event=>{const day=event.target.value;if(day)void openSession(day);}}/></label></div>
+      {!demo&&canRecord&&<form onSubmit={event=>formAction(event,async fields=>{
+        const created=await api<{id:number}>('lessons',json('POST',Object.fromEntries(fields)));
+        const today=(await api<Dashboard>('dashboard')).day;await refresh(today);
+        await refreshLessons(today);setLessonId(created.id);setNotice('Class session opened.');
+      })}>
+        <label>Lesson title<input name="title" maxLength={100} required placeholder="e.g. Mathematics · Period 2"/></label>
+        {admin?<><label>Grade or class<input name="grade" maxLength={40} required/></label><label>Subject (optional)<input name="subject" maxLength={80}/></label></>:
+          <><p>Class {lessonList?.scope}</p><label>Assigned subject<select name="subject" required defaultValue=""><option value="" disabled>Choose a subject</option>{lessonList?.subjects.map(subject=><option key={subject}>{subject}</option>)}</select></label></>}
+        <button disabled={busy||(!admin&&!lessonList?.subjects.length)}>Open session now</button>
+      </form>}
+      {lessonList?.lessons.length?<label>Choose a lesson<select value={lessonId??''} onChange={event=>{setLessonCamera(false);setReady(false);setLessonFilter('');setLessonSearch('');setLessonId(Number(event.target.value));}}>
+        {lessonList.lessons.map(item=><option key={item.id} value={item.id}>{item.opened.slice(11,16)} · {item.title.replace(/^DEMO - /,'')} · {displayClass(item.grade)} · {item.closed?'Closed':'Open'}</option>)}
+      </select></label>:<p>No class sessions for this date.</p>}</section>
+      <section className="card"><div className="section-head"><div><h2>Planned lessons</h2><p>Week 13 timetable · Scheduled entries have no attendance until a session is opened.</p></div><button type="button" disabled={busy} onClick={()=>openSession('2026-12-13')}>View Week 13</button></div>
+      {planned.length?<div className="table-wrap"><table><thead><tr><th>Time</th><th>Class</th><th>Subject</th><th>Teacher</th>{!demo&&canRecord&&<th>Session</th>}</tr></thead><tbody>
+        {planned.map(entry=><tr key={entry.grade+'-'+entry.periods}><td>{entry.start}–{entry.end}</td><td>{entry.grade}</td><td>{entry.title}</td><td>{entry.teacher}</td>
+          {!demo&&canRecord&&<td><button type="button" disabled={busy} onClick={()=>{if(window.confirm('Open this lesson as a session for today?'))void run(async()=>{
+            const created=await api<{id:number}>('lessons',json('POST',{title:entry.title,grade:entry.grade,subject:entry.title}));
+            await refresh(data.today);await refreshLessons(data.today);setLessonId(created.id);setNotice('Class session opened for today.');
+          });}}>Open today</button></td>}</tr>)}
+        </tbody></table></div>:<p>No timetable entries for this date.</p>}</section>
+      <section className="card"><h2>Attendance totals by student</h2><p>All closed lessons</p>
+
+        <div className="table-wrap"><table><thead><tr><th>Student</th><th>Class</th><th>Lessons</th><th>Present</th><th>Of which late</th><th>Absent</th><th>Attendance</th></tr></thead><tbody>
+        {totals.map(row=><tr key={row.id}><td>{row.name}</td><td>{displayClass(row.grade)}</td><td>{row.lessons}</td><td>{row.present}</td><td>{row.late}</td><td>{row.absent}</td><td>{(row.present*100/row.lessons).toFixed(1)}%</td></tr>)}
+        {!totals.length&&<tr><td colSpan={7}>No closed lessons in this view.</td></tr>}
+        </tbody>{totals.length>0&&<tfoot><tr><th colSpan={2}>Total attendance records</th><th>{sumTotals.lessons}</th><th>{sumTotals.present}</th><th>{sumTotals.late}</th><th>{sumTotals.absent}</th><th>{(100*sumTotals.present/sumTotals.lessons).toFixed(1)}%</th></tr></tfoot>}</table></div></section>
+      {lesson&&<section className="card lesson-card"><div className="section-head lesson-head"><div><span className={'pill '+(lesson.closed?'absent':'present')}>{lesson.closed?'Closed':'Open'}</span><h2>{lesson.title.replace(/^DEMO - /,'')}</h2>{lesson.is_demo&&<p className="notice">Presentation attendance · simulated records</p>}
+        <p>Class {displayClass(lesson.grade)} · Started {lesson.opened.slice(11,16)}{lesson.closed?' · Closed at '+lesson.closed.slice(11,16):''}</p></div>
+        {lesson.editable&&!lesson.closed&&<div className="row-actions"><button type="button" disabled={busy} onClick={()=>{setReady(false);setLessonCamera(!lessonCamera);}}>{lessonCamera?'Hide camera':'Use camera'}</button><button className="close-lesson" type="button" disabled={busy} onClick={()=>setCloseConfirmation(lesson.id)}>Close session</button></div>}
+      </div>
+      {lesson.editable&&!lesson.closed&&closeConfirmation===lesson.id&&<section className="lesson-confirm" aria-label="Confirm lesson closure">
+        <strong>Close this lesson?</strong><p>Students without a check-in will be marked absent, and this lesson will stop accepting arrivals.</p>
+        <div className="row-actions"><button type="button" disabled={busy} onClick={()=>setCloseConfirmation(null)}>Keep open</button>
+        <button type="button" className="close-lesson" disabled={busy} onClick={()=>run(async()=>{
+          await api('lessons/'+lesson.id+'/close',{method:'POST'});setCloseConfirmation(null);setLessonCamera(false);setReady(false);await refreshLessons(data.day);
+        })}>Confirm closure</button></div>
+      </section>}
+      {lesson.editable&&!lesson.closed&&lessonCamera&&<div className="lesson-camera"><video ref={video} autoPlay playsInline muted/><div className="row-actions">
+        <button disabled={busy||ready} onClick={camera}>Enable camera</button>
+        <button disabled={busy||!ready} onClick={()=>run(async()=>{
+          const result=await api<{message:string}>('lessons/'+lesson.id+'/camera',json('POST',{image:snapshot().toDataURL('image/jpeg',0.85)}));
+          await refreshLessons(data.day);setNotice(result.message);
+        })}>Check in to this lesson</button>
+      </div></div>}
+      <div className="stats">{(lesson.is_demo?['Present','Late','Absent','Pending']:['Present','Absent','Pending']).map(status=><div className={'card stat '+status.toLowerCase()} key={status}><span>{lesson.is_demo&&status==='Present'?'On time':status}</span><strong>{lesson.students.filter(student=>student.status===status).length}</strong></div>)}</div>
+      <div className="section-head lesson-tools">
+        <input aria-label="Search lesson students" placeholder="Search student name or ID" value={lessonSearch} onChange={event=>setLessonSearch(event.target.value)}/>
+        <select aria-label="Lesson attendance status" value={lessonFilter} onChange={event=>setLessonFilter(event.target.value)}><option value="">All statuses</option><option value="Present">{lesson.is_demo?"On time":"Present"}</option><option>Late</option><option>Absent</option><option>Pending</option></select>
+        {canExport&&<a className="button" href={'/api/lessons/'+lesson.id+'/export?demo='+demo}>Export lesson</a>}
+      </div>
+      <div className="table-wrap"><table><thead><tr><th>Student</th><th>Arrival</th><th>Status</th>{lesson.editable&&!lesson.closed&&<th>Action</th>}</tr></thead><tbody>
+      {lessonRows.map(student=><tr key={student.id}><td>{student.name}</td><td>{student.arrived?.slice(11,19)||'—'}</td><td><span className={'pill '+student.status.toLowerCase()}>{student.status}</span></td>
+      {lesson.editable&&!lesson.closed&&<td>{!student.arrived&&<button disabled={busy} onClick={()=>run(async()=>{
+        await api('lessons/'+lesson.id+'/students/'+encodeURIComponent(student.id),{method:'POST'});await refreshLessons(data.day);
+      })}>Mark present</button>}{student.arrived&&<button className="close-lesson" disabled={busy} onClick={()=>run(async()=>{
+        await api('lessons/'+lesson.id+'/students/'+encodeURIComponent(student.id),{method:'DELETE'});await refreshLessons(data.day);
+      })}>Undo check-in</button>}</td>}</tr>)}
+      {!lessonRows.length&&<tr><td colSpan={lesson.editable&&!lesson.closed?4:3}>No students match these filters.</td></tr>}</tbody></table></div></section>}
+    </>}
+    {admin&&tab==='Devices'&&<section className="card"><h2>Classroom cameras</h2><p>Pair each Raspberry Pi with the exact class in its student profiles.</p>
+      <form onSubmit={event=>formAction(event,async fields=>{
+        setPairToken('');
+        const result=await api<{token:string}>('camera-devices',json('POST',Object.fromEntries(fields)));
+        setPairToken(result.token);setDevices(await api<typeof devices>('camera-devices'));
+      })}><label>Device name<input name="name" maxLength={80} required/></label>
+      <label>Exact class<input name="grade" maxLength={40} required/></label><button disabled={busy}>Pair camera</button></form>
+      {pairToken&&<label>One-time setup token<input readOnly value={pairToken} onFocus={event=>event.target.select()}/></label>}
+      <div className="table-wrap"><table><thead><tr><th>Device</th><th>Class</th><th>Last contact</th><th>Access</th></tr></thead><tbody>
+      {devices.map(device=><tr key={device.id}><td>{device.name}</td><td>{device.grade}</td><td>{device.last_seen?.replace('T',' ').slice(0,19)||'Never connected'}</td><td>
+      <button disabled={busy} onClick={()=>{if(window.confirm('Revoke access for this camera?'))void run(async()=>{
+        await api('camera-devices/'+device.id,{method:'DELETE'});setDevices(await api<typeof devices>('camera-devices'));
+      });}}>Revoke</button></td></tr>)}</tbody></table></div></section>}
+    {tab==='Timetable'&&<section className="card"><div className="section-head"><div><h2>Grade 12 timetable</h2><p>Week 13 · 13–17 December 2026</p></div>
+        {tableGrade&&<label>Class<select value={tableGrade} onChange={event=>setTableGrade(event.target.value)}>{Object.keys(timetable).map(grade=><option key={grade}>{grade}</option>)}</select></label>}
+      </div>
+      {!tableGrade&&<p>No timetable is assigned to this account.</p>}
+      <div className="schedule-grid">{(timetable[tableGrade]||[]).map((day,index)=><article key={index}><h3>{['Sunday','Monday','Tuesday','Wednesday','Thursday'][index]}</h3>
+        {day.map(line=>{const [period,title,teacher]=line.split('|');const slots=period.split('-').map(Number);const start=['07:45','08:25','09:05','09:45','10:45','11:25','12:05','12:45','13:40','14:20','14:55'];const end=['08:25','09:05','09:45','10:25','11:25','12:05','12:45','13:25','14:20','14:55','15:30'];return <div key={period} className="schedule-entry"><small>{start[slots[0]-1]}–{end[slots[slots.length-1]-1]}</small><strong>{title}</strong><span>{teacher}</span></div>;})}
+      </article>)}</div></section>}
+    {admin&&tab==='Accounts'&&<>
+      <section className="card"><div className="section-head"><div><h2>Prepared invitations</h2><p>Save an email first. Sending is a separate action.</p></div><input aria-label="Search prepared invitations" placeholder="Search by name" value={draftSearch} onChange={event=>setDraftSearch(event.target.value)}/></div>
+      <div className="table-wrap"><table><thead><tr><th>Name</th><th>Role</th><th>Status</th><th>Email</th><th>Send</th></tr></thead><tbody>
+      {drafts.filter(draft=>draft.name.toLowerCase().includes(draftSearch.trim().toLowerCase())).map(draft=><tr key={draft.id}><td>{draft.name}</td><td>{roleNames[draft.role]}{draft.subjects&&<small> · {draft.subjects.split("|").join(", ")}</small>}</td><td>{draft.status}</td><td>
+      <form key={draft.email||'empty'} onSubmit={event=>formAction(event,async fields=>{
+        await api('invite-drafts/'+encodeURIComponent(draft.id),json('PUT',Object.fromEntries(fields)));
+        await refreshDrafts();setNotice('Email saved. Invitation is ready to send.');
+      })}><input aria-label={'Email for '+draft.name} type="email" name="email" required defaultValue={draft.email||''} readOnly={draft.status!=='Draft'}/>{draft.status==='Draft'&&<button disabled={busy}>Save email</button>}</form></td>
+      <td>{draft.email&&draft.status!=='Activated'&&<button disabled={busy} onClick={()=>{if(window.confirm('Send an invitation to '+draft.email+'?'))void run(async()=>{
+        await api('invite-drafts/'+encodeURIComponent(draft.id)+'/send',{method:'POST'});await refreshDrafts();setNotice('Invitation sent.');
+      });}}>{draft.status==='Sent'?'Resend':'Send invitation'}</button>}</td></tr>)}
+      </tbody></table></div></section>
+      <section className="card"><h2>Invite a user</h2><p>The invitation is emailed automatically and expires in 24 hours.</p>
+      <form onSubmit={event=>formAction(event,async fields=>{
+        const result=await api<{email:string}>('invitations',json('POST',Object.fromEntries(fields)));
+        setNotice('Invitation sent to '+result.email+'.');
+      })}>
+        <label>Email<input type="email" name="email" required/></label>
+        <label>Role<select name="role" value={inviteRole} onChange={event=>setInviteRole(event.target.value as Role)}>
+          {(['parent','manager','teacher','student'] as Role[]).map(role=><option key={role} value={role}>{roleNames[role]}</option>)}
+        </select></label>
+        {inviteRole==='teacher'&&<><label>Exact grade or class<input name="scope" required maxLength={100}/></label><label>Subjects (comma separated)<input name="subjects" required maxLength={400}/></label></>}
+        {inviteRole==='student'&&<label>Student<select name="scope" required defaultValue=""><option value="" disabled>Select a student</option>
+          {studentOptions.map(row=><option key={row.id} value={row.id}>{row.name} · {row.grade} · {row.id}</option>)}
+        </select></label>}
+        <button disabled={busy}>Send invitation</button>
+      </form></section>
+      <section className="card"><div className="section-head"><h2>Account control panel</h2>
+        <input aria-label="Search accounts" placeholder="Search email or username" value={accountSearch} onChange={event=>setAccountSearch(event.target.value)}/>
+        <select aria-label="Filter account role" value={accountRole} onChange={event=>setAccountRole(event.target.value)}><option value="">All roles</option>
+          {(Object.keys(roleNames) as Role[]).map(role=><option key={role} value={role}>{roleNames[role]}</option>)}
+        </select></div>
+        <div className="table-wrap"><table><thead><tr><th>Account</th><th>Role</th><th>Status</th><th>Scope</th><th>Access controls</th></tr></thead><tbody>
+        {accounts.filter(user=>(!accountRole||user.role===accountRole)&&user.username.includes(accountSearch.trim().toLowerCase())).map(user=><tr key={user.username}>
+          <td>{user.username}</td><td>{roleNames[user.role]}</td><td><span className={'pill '+(user.enabled?'present':'absent')}>{user.enabled?'Active':'Disabled'}</span></td><td>{user.scope||'—'}{user.subjects&&<small> · {user.subjects.split('|').join(', ')}</small>}</td>
+          <td>{user.username==='admin'||user.username===data.username?'Protected':editingAccount===user.username?
+            <><AccountEditor key={user.username} user={user} busy={busy} save={value=>run(async()=>{
+                await api('accounts/'+encodeURIComponent(user.username),json('PATCH',value));
+                await refreshAccounts();setEditingAccount(null);setNotice('Account access updated.');
+              })}/><button className="text-button" onClick={()=>setEditingAccount(null)}>Cancel</button></>:
+            <button onClick={()=>setEditingAccount(user.username)}>Edit access</button>}
+          {user.enabled&&user.username.includes('@')&&!user.username.endsWith('.test')&&<button type="button" disabled={busy} onClick={()=>{if(window.confirm('Email a sign-in link to '+user.username+'?'))void run(async()=>{
+            await api('accounts/'+encodeURIComponent(user.username)+'/send-sign-in',{method:'POST'});setNotice('Sign-in link sent.');
+          });}}>Send sign-in link</button>}</td>
+        </tr>)}
+        </tbody></table></div>
+        {!accounts.some(user=>(!accountRole||user.role===accountRole)&&user.username.includes(accountSearch.trim().toLowerCase()))&&<p>No accounts match these filters.</p>}
+      </section>
+    </>}
+    {admin&&tab==='Settings'&&<section className="card"><h2>Attendance policy</h2><p>Arrivals after the cutoff are late. Missing arrivals show as absent after 15:00 on the server’s local clock.</p><form onSubmit={event=>formAction(event,async fields=>{await api('settings',json('PUT',Object.fromEntries(fields)));await refresh();setNotice('Cutoff saved.');})}><label>Late cutoff<input type="time" name="cutoff" defaultValue={data.cutoff} required/></label><button disabled={busy}>Save policy</button></form></section>}
+    </main>
+  </div>;
+}
