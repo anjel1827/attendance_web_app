@@ -5,7 +5,7 @@ type Student = {id:string;name:string;grade:string;guardian:string|null;active:n
 type Role = 'admin'|'manager'|'teacher'|'student'|'parent';
 type Account = {username:string;role:Role;scope:string;subjects:string;enabled:number;protected?:boolean};
 const roleNames:Record<Role,string>={admin:'Administrator',manager:'Manager',teacher:'Teacher',student:'Student',parent:'Parent'};
-type Lesson = {is_demo:boolean;id:number;title:string;grade:string;opened:string;closed:string|null;editable:boolean;
+type Lesson = {id:number;title:string;grade:string;opened:string;closed:string|null;editable:boolean;
   students:{id:string;name:string;arrived:string|null;status:'Present'|'Late'|'Absent'|'Pending'}[]};
 type LessonList = {scope:string;subjects:string[];lessons:Lesson[]};
 type InviteDraft={id:string;name:string;role:'teacher'|'student';scope:string;subjects:string;email:string|null;status:string};
@@ -14,7 +14,7 @@ type CalendarDay={day:string;lessons:number;present:number;late:number;absent:nu
 type CameraDevice={id:number;name:string;grade:string;last_seen:string|null;synced_version:string|null;synced_at:string|null;sync_status:'not_synced'|'pending'|'synced'};
 const utcDay=(value:string)=>new Date(value+'T12:00:00Z');
 const dayKey=(value:Date)=>value.toISOString().slice(0,10);
-type Dashboard = {demo_day:string|null;role:Role;username:string;day:string;today:string;cutoff:string;rows:Student[];history:{day:string;status:string;count:number}[];activity:{day:string;name:string;arrival:string;status:string}[]};
+type Dashboard = {role:Role;username:string;day:string;today:string;cutoff:string;rows:Student[];history:{day:string;status:string;count:number}[];activity:{day:string;name:string;arrival:string;status:string}[]};
 
 async function api<T>(path:string, options?: RequestInit):Promise<T> {
   const response=await fetch('/api/'+path,options);
@@ -25,8 +25,6 @@ async function api<T>(path:string, options?: RequestInit):Promise<T> {
 function json(method:string, data:unknown):RequestInit {
   return {method,headers:{'Content-Type':'application/json'},body:JSON.stringify(data)};
 }
-
-function displayClass(grade:string) { return grade==='DEMO - Presentation'?'Grade 12 Presentation':grade; }
 
 function AccountEditor({user,busy,save}:{user:Account;busy:boolean;save:(value:{role:Role;scope:string;subjects:string;enabled:boolean})=>void}) {
   const [role,setRole]=useState(user.role);
@@ -98,21 +96,20 @@ export default function Home() {
   async function refresh(day?:string) {
     setData(await api<Dashboard>('dashboard'+(day?'?day='+encodeURIComponent(day):'')));
   }
-  const [demo,setDemo]=useState(false);
-  async function loadOverview(day:string,mode=demo) {
+  async function loadOverview(day:string) {
     const encoded=encodeURIComponent(day);
     const [byDate,sessions,monthRows,report]=await Promise.all([
       api<Dashboard>('dashboard?day='+encoded),
-      api<LessonList>('lessons?day='+encoded+'&demo='+mode),
-      api<CalendarDay[]>('attendance-calendar?month='+encoded+'&demo='+mode),
-      api<typeof reports>('subject-report?demo='+mode),
+      api<LessonList>('lessons?day='+encoded),
+      api<CalendarDay[]>('attendance-calendar?month='+encoded),
+      api<typeof reports>('subject-report'),
     ]);
     setData(byDate);setLessonList(sessions);setCalendar(monthRows);setOverviewLesson(null);
-    setDemo(mode);setReports(report);setTab('Overview');
+    setReports(report);setTab('Overview');
   }
   async function loadPortal() {
     const current=await api<Dashboard>('dashboard');
-    await loadOverview(current.demo_day||current.day,!!current.demo_day);
+    await loadOverview(current.day);
   }
   useEffect(()=>{
     const readInvitation = () => {
@@ -155,8 +152,8 @@ export default function Home() {
           if(!controller.signal.aborted)setDevices(result);
         }else if(tab==='Sessions'){
           const [sessions,studentTotals]=await Promise.all([
-            api<LessonList>('lessons?day='+day+'&demo='+demo,options),
-            api<LessonTotal[]>('lesson-totals?demo='+demo,options),
+            api<LessonList>('lessons?day='+day,options),
+            api<LessonTotal[]>('lesson-totals',options),
           ]);
           if(!controller.signal.aborted){
             setLessonList(sessions);setTotals(studentTotals);
@@ -165,9 +162,9 @@ export default function Home() {
         }else{
           const [dashboard,sessions,monthRows,report]=await Promise.all([
             api<Dashboard>('dashboard?day='+day,options),
-            api<LessonList>('lessons?day='+day+'&demo='+demo,options),
-            api<CalendarDay[]>('attendance-calendar?month='+day+'&demo='+demo,options),
-            api<typeof reports>('subject-report?demo='+demo,options),
+            api<LessonList>('lessons?day='+day,options),
+            api<CalendarDay[]>('attendance-calendar?month='+day,options),
+            api<typeof reports>('subject-report',options),
           ]);
           if(!controller.signal.aborted){setData(dashboard);setLessonList(sessions);setCalendar(monthRows);setReports(report);}
         }
@@ -178,7 +175,7 @@ export default function Home() {
     }
     const timer=window.setInterval(()=>void poll(),5000);
     return ()=>{window.clearInterval(timer);controller.abort();};
-  },[data?.username,data?.role,data?.day,tab,demo,busy]);
+  },[data?.username,data?.role,data?.day,tab,busy]);
 
   async function run(action:()=>Promise<void>) {
     setBusy(true);
@@ -256,7 +253,7 @@ export default function Home() {
   async function refreshAccounts() { setAccounts(await api<Account[]>('accounts')); }
   async function refreshDrafts() { setDrafts(await api<InviteDraft[]>('invite-drafts')); }
   async function refreshTotals() {
-    setTotals(await api<LessonTotal[]>('lesson-totals?demo='+demo));
+    setTotals(await api<LessonTotal[]>('lesson-totals'));
   }
   const rows=data.rows.filter(row=>
     (!statusFilter||row.status===statusFilter)&&[row.id,row.name,row.grade,row.status].join(' ').toLowerCase().includes(filter.trim().toLowerCase())
@@ -280,7 +277,7 @@ export default function Home() {
   const peak=Math.max(1,...trend.map(point=>point.total));
   const periodTotal=trend.reduce((total,point)=>total+point.total,0);
   const refreshLessons=async(day:string)=>{
-    const [result,scheduled]=await Promise.all([api<LessonList>('lessons?day='+encodeURIComponent(day)+'&demo='+demo),api<typeof planned>('planned-lessons?day='+encodeURIComponent(day))]);
+    const [result,scheduled]=await Promise.all([api<LessonList>('lessons?day='+encodeURIComponent(day)),api<typeof planned>('planned-lessons?day='+encodeURIComponent(day))]);
     setPlanned(scheduled);
     setLessonList(result);
     setLessonId(current=>result.lessons.some(lesson=>lesson.id===current)?current:result.lessons[0]?.id??null);
@@ -330,7 +327,7 @@ export default function Home() {
   const overviewCalendar=<>
     <div className="overview-metrics">
       <div className="card"><span>Lessons this month</span><strong>{monthly.lessons}</strong><small>{monthly.present+monthly.absent+monthly.pending} total records{monthly.pending?' · '+monthly.pending+' pending':''}</small></div>
-      <div className="card"><span>Present this month</span><strong>{monthly.present}</strong>{demo&&<small>Includes {monthly.late} late</small>}</div>
+      <div className="card"><span>Present this month</span><strong>{monthly.present}</strong></div>
       <div className="card"><span>Absent this month</span><strong>{monthly.absent}</strong></div>
       <div className="card"><span>Attendance rate{monthly.pending>0?" (excludes pending)":""}</span><strong>{monthly.present+monthly.absent?Math.round(100*monthly.present/(monthly.present+monthly.absent))+'%':'—'}</strong></div>
     </div>
@@ -372,10 +369,6 @@ export default function Home() {
     <main><header><div><p className="eyebrow">ATTENDANCE MANAGEMENT</p><h1>{tab}</h1></div>{tab==='Overview'&&<label>Attendance date<input type="date" value={data.day} onChange={event=>{const day=event.target.value;if(day)void run(()=>loadOverview(day));}}/></label>}</header>
     {notice&&<p className="notice" role="status">{notice}</p>}
     {liveRefreshError&&<p className="notice" role="status">Live refresh unavailable. Showing the last loaded data; retrying automatically.</p>}
-    {(tab==='Overview'||tab==='Sessions')&&data.demo_day&&<section className="card section-head">
-      <strong>{demo?'Presentation attendance · Simulated records':'Live attendance'}</strong>
-      <button type="button" disabled={busy} onClick={()=>run(()=>loadOverview(demo?data.today:data.demo_day!,!demo))}>{demo?'View live attendance':'View presentation attendance'}</button>
-    </section>}
     {tab==='Overview'&&reports.length>0&&<section className="card subject-report">
       <h2>{data.role==='teacher'?'Class attendance · '+reports[0].grade:'Attendance by subject'}</h2>
       <p>All closed lessons · Select an absence count to see dates and start times.</p>
@@ -392,8 +385,8 @@ export default function Home() {
       })}
     </section>}
     {tab==='Overview'&&overviewCalendar}
-    {tab==='Overview'&&!demo&&(admin||data.role==='manager')&&<details className="card"><summary>Daily gate check-ins</summary>{analytics}</details>}
-    {((tab==='Overview'&&!demo&&(admin||data.role==='manager'))||tab==='Students')&&<section className="card"><div className="section-head"><h2>{tab==='Students'?'Student directory':'Daily register'}</h2><input aria-label="Search records" placeholder="Search records" value={filter} onChange={event=>setFilter(event.target.value)}/><select aria-label="Filter by attendance status" value={statusFilter} onChange={event=>setStatusFilter(event.target.value)}><option value="">All statuses</option>{counts.map(({status})=><option key={status}>{status}</option>)}</select>{canExport&&tab==='Overview'&&<><a className="button" href={'/api/export?day='+data.day}>Excel</a><button type="button" onClick={()=>window.print()}>Print / PDF</button></>}</div>
+    {tab==='Overview'&&(admin||data.role==='manager')&&<details className="card"><summary>Daily gate check-ins</summary>{analytics}</details>}
+    {((tab==='Overview'&&(admin||data.role==='manager'))||tab==='Students')&&<section className="card"><div className="section-head"><h2>{tab==='Students'?'Student directory':'Daily register'}</h2><input aria-label="Search records" placeholder="Search records" value={filter} onChange={event=>setFilter(event.target.value)}/><select aria-label="Filter by attendance status" value={statusFilter} onChange={event=>setStatusFilter(event.target.value)}><option value="">All statuses</option>{counts.map(({status})=><option key={status}>{status}</option>)}</select>{canExport&&tab==='Overview'&&<><a className="button" href={'/api/export?day='+data.day}>Excel</a><button type="button" onClick={()=>window.print()}>Print / PDF</button></>}</div>
       <div className="table-wrap"><table><thead><tr><th>Student</th><th>ID</th><th>Grade</th><th>Arrival</th><th>Status</th>{showRegisterActions&&<th>Actions</th>}</tr></thead><tbody>{rows.map(row=><tr key={row.id}><td>{row.name}</td><td>{row.id}</td><td>{row.grade||'—'}</td><td>{row.arrival||'—'}</td><td><span className={'pill '+row.status.toLowerCase()}>{row.status}</span></td>{showRegisterActions&&<td className="row-actions">{row.active===1&&(tab==='Students'?<><button onClick={()=>run(async()=>{setPhotos(await api<number[]>('students/'+encodeURIComponent(row.id)+'/photos'));setEditing(row);})}>Edit / photos</button><button onClick={()=>{if(window.confirm('Archive this student and remove their face templates?'))void run(async()=>{await api('students/'+encodeURIComponent(row.id),{method:'DELETE'});await refresh();});}}>Archive</button></>:!row.arrival&&<button disabled={busy} onClick={()=>run(async()=>{const result=await api<{message:string}>('manual/'+encodeURIComponent(row.id),{method:'POST'});await refresh();setNotice(result.message);})}>Record today</button>)}</td>}</tr>)}{rows.length===0&&<tr><td colSpan={showRegisterActions?6:5}>{filter||statusFilter?'No records match these filters.':'No attendance records for this date.'}</td></tr>}</tbody></table></div></section>}
     {admin&&tab==='Students'&&<section className="card"><h2>{editing?'Edit student':'Register a student'}</h2><form key={editing?.id||'new'} onSubmit={event=>formAction(event,async fields=>{
       if(editing) await api('students/'+encodeURIComponent(editing.id),json('PATCH',Object.fromEntries(fields)));
@@ -424,7 +417,7 @@ export default function Home() {
     {tab==='Sessions'&&<>
       <section className="card"><div className="section-head"><div><h2>Class sessions</h2><p>{shownDate}</p></div>
       <label>Session date<input type="date" value={data.day} onChange={event=>{const day=event.target.value;if(day)void openSession(day);}}/></label></div>
-      {!demo&&canRecord&&<form onSubmit={event=>formAction(event,async fields=>{
+      {canRecord&&<form onSubmit={event=>formAction(event,async fields=>{
         const created=await api<{id:number}>('lessons',json('POST',Object.fromEntries(fields)));
         const today=(await api<Dashboard>('dashboard')).day;await refresh(today);
         await refreshLessons(today);setLessonId(created.id);setNotice('Class session opened.');
@@ -435,12 +428,12 @@ export default function Home() {
         <button disabled={busy||(!admin&&!lessonList?.subjects.length)}>Open session now</button>
       </form>}
       {lessonList?.lessons.length?<label>Choose a lesson<select value={lessonId??''} onChange={event=>{setLessonCamera(false);setReady(false);setLessonFilter('');setLessonSearch('');setLessonId(Number(event.target.value));}}>
-        {lessonList.lessons.map(item=><option key={item.id} value={item.id}>{item.opened.slice(11,16)} · {item.title.replace(/^DEMO - /,'')} · {displayClass(item.grade)} · {item.closed?'Closed':'Open'}</option>)}
+        {lessonList.lessons.map(item=><option key={item.id} value={item.id}>{item.opened.slice(11,16)} · {item.title} · {item.grade} · {item.closed?'Closed':'Open'}</option>)}
       </select></label>:<p>No class sessions for this date.</p>}</section>
       <section className="card"><div className="section-head"><div><h2>Planned lessons</h2><p>Week 13 timetable · Scheduled entries have no attendance until a session is opened.</p></div><button type="button" disabled={busy} onClick={()=>openSession('2026-12-13')}>View Week 13</button></div>
-      {planned.length?<div className="table-wrap"><table><thead><tr><th>Time</th><th>Class</th><th>Subject</th><th>Teacher</th>{!demo&&canRecord&&<th>Session</th>}</tr></thead><tbody>
+      {planned.length?<div className="table-wrap"><table><thead><tr><th>Time</th><th>Class</th><th>Subject</th><th>Teacher</th>{canRecord&&<th>Session</th>}</tr></thead><tbody>
         {planned.map(entry=><tr key={entry.grade+'-'+entry.periods}><td>{entry.start}–{entry.end}</td><td>{entry.grade}</td><td>{entry.title}</td><td>{entry.teacher}</td>
-          {!demo&&canRecord&&<td><button type="button" disabled={busy} onClick={()=>{if(window.confirm('Open this lesson as a session for today?'))void run(async()=>{
+          {canRecord&&<td><button type="button" disabled={busy} onClick={()=>{if(window.confirm('Open this lesson as a session for today?'))void run(async()=>{
             const created=await api<{id:number}>('lessons',json('POST',{title:entry.title,grade:entry.grade,subject:entry.title}));
             await refresh(data.today);await refreshLessons(data.today);setLessonId(created.id);setNotice('Class session opened for today.');
           });}}>Open today</button></td>}</tr>)}
@@ -448,14 +441,14 @@ export default function Home() {
       <section className="card"><h2>Attendance totals by student</h2><p>All closed lessons</p>
 
         <div className="table-wrap"><table><thead><tr><th>Student</th><th>Class</th><th>Lessons</th><th>Present</th><th>Of which late</th><th>Absent</th><th>Attendance</th></tr></thead><tbody>
-        {totals.map(row=><tr key={row.id}><td>{row.name}</td><td>{displayClass(row.grade)}</td><td>{row.lessons}</td><td>{row.present}</td><td>{row.late}</td><td>{row.absent}</td><td>{(row.present*100/row.lessons).toFixed(1)}%</td></tr>)}
+        {totals.map(row=><tr key={row.id}><td>{row.name}</td><td>{row.grade}</td><td>{row.lessons}</td><td>{row.present}</td><td>{row.late}</td><td>{row.absent}</td><td>{(row.present*100/row.lessons).toFixed(1)}%</td></tr>)}
         {!totals.length&&<tr><td colSpan={7}>No closed lessons in this view.</td></tr>}
         </tbody>{totals.length>0&&<tfoot><tr><th colSpan={2}>Total attendance records</th><th>{sumTotals.lessons}</th><th>{sumTotals.present}</th><th>{sumTotals.late}</th><th>{sumTotals.absent}</th><th>{(100*sumTotals.present/sumTotals.lessons).toFixed(1)}%</th></tr></tfoot>}</table></div></section>
-      {lesson&&<section className="card lesson-card"><div className="section-head lesson-head"><div><span className={'pill '+(lesson.closed?'absent':'present')}>{lesson.closed?'Closed':'Open'}</span><h2>{lesson.title.replace(/^DEMO - /,'')}</h2>{lesson.is_demo&&<p className="notice">Presentation attendance · simulated records</p>}
-        <p>Class {displayClass(lesson.grade)} · Started {lesson.opened.slice(11,16)}{lesson.closed?' · Closed at '+lesson.closed.slice(11,16):''}</p></div>
+      {lesson&&<section className="card lesson-card"><div className="section-head lesson-head"><div><span className={'pill '+(lesson.closed?'absent':'present')}>{lesson.closed?'Closed':'Open'}</span><h2>{lesson.title}</h2>
+        <p>Class {lesson.grade} · Started {lesson.opened.slice(11,16)}{lesson.closed?' · Closed at '+lesson.closed.slice(11,16):''}</p></div>
         {lesson.editable&&!lesson.closed&&<div className="row-actions"><button type="button" disabled={busy} onClick={()=>{setReady(false);setLessonCamera(!lessonCamera);}}>{lessonCamera?'Hide camera':'Browser camera (fallback)'}</button><button className="close-lesson" type="button" disabled={busy} onClick={()=>setCloseConfirmation(lesson.id)}>Close session</button></div>}
       </div>
-      {!lesson.is_demo&&!lesson.closed&&<p role="status">Paired Raspberry Pi cameras for this class can check students in automatically. Attendance updates every 5 seconds.</p>}
+      {!lesson.closed&&<p role="status">Paired Raspberry Pi cameras for this class can check students in automatically. Attendance updates every 5 seconds.</p>}
       {lesson.editable&&!lesson.closed&&closeConfirmation===lesson.id&&<section className="lesson-confirm" aria-label="Confirm lesson closure">
         <strong>Close this lesson?</strong><p>Students without a check-in will be marked absent. Queued device events detected during this lesson may still arrive.</p>
         <div className="row-actions"><button type="button" disabled={busy} onClick={()=>setCloseConfirmation(null)}>Keep open</button>
@@ -470,11 +463,11 @@ export default function Home() {
           await refreshLessons(data.day);setNotice(result.message);
         })}>Check in to this lesson</button>
       </div></div>}
-      <div className="stats">{(lesson.is_demo?['Present','Late','Absent','Pending']:['Present','Absent','Pending']).map(status=><div className={'card stat '+status.toLowerCase()} key={status}><span>{lesson.is_demo&&status==='Present'?'On time':status}</span><strong>{lesson.students.filter(student=>student.status===status).length}</strong></div>)}</div>
+      <div className="stats">{['Present','Absent','Pending'].map(status=><div className={'card stat '+status.toLowerCase()} key={status}><span>{status}</span><strong>{lesson.students.filter(student=>student.status===status).length}</strong></div>)}</div>
       <div className="section-head lesson-tools">
         <input aria-label="Search lesson students" placeholder="Search student name or ID" value={lessonSearch} onChange={event=>setLessonSearch(event.target.value)}/>
-        <select aria-label="Lesson attendance status" value={lessonFilter} onChange={event=>setLessonFilter(event.target.value)}><option value="">All statuses</option><option value="Present">{lesson.is_demo?"On time":"Present"}</option><option>Late</option><option>Absent</option><option>Pending</option></select>
-        {canExport&&<a className="button" href={'/api/lessons/'+lesson.id+'/export?demo='+demo}>Export lesson</a>}
+        <select aria-label="Lesson attendance status" value={lessonFilter} onChange={event=>setLessonFilter(event.target.value)}><option value="">All statuses</option><option>Present</option><option>Absent</option><option>Pending</option></select>
+        {canExport&&<a className="button" href={'/api/lessons/'+lesson.id+'/export'}>Export lesson</a>}
       </div>
       <div className="table-wrap"><table><thead><tr><th>Student</th><th>Arrival</th><th>Status</th>{lesson.editable&&!lesson.closed&&<th>Action</th>}</tr></thead><tbody>
       {lessonRows.map(student=><tr key={student.id}><td>{student.name}</td><td>{student.arrived?.slice(11,19)||'—'}</td><td><span className={'pill '+student.status.toLowerCase()}>{student.status}</span></td>

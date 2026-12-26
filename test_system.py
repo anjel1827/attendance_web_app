@@ -64,6 +64,14 @@ class SystemTest(unittest.TestCase):
                 def extract_embedding(self, face):
                     return face
             backend.load_model = lambda: types.SimpleNamespace(engine=SyntheticEngine())
+            # Historical presentation data must not change the initial live view.
+            from datetime import datetime, timedelta
+            historical = (datetime.now() - timedelta(days=1)).isoformat()
+            with backend.database() as db:
+                db.execute('INSERT INTO students VALUES(?,?,?,?,?,1)', ('historical','Historical sample','DEMO-65638E27',None,historical[:10]))
+                db.execute('INSERT INTO lessons(title,grade,teacher,opened,closed,is_demo) VALUES(?,?,?,?,?,1)', ('Historical presentation','DEMO-65638E27','teacher',historical,historical))
+                lesson_id = db.execute('SELECT id FROM lessons WHERE is_demo=1').fetchone()[0]
+                db.execute('INSERT INTO lesson_roster(lesson,student) VALUES(?,?)', (lesson_id,'historical'))
             server = uvicorn.Server(uvicorn.Config(backend.app,log_level='error'))
             thread = threading.Thread(target=server.run,kwargs={'sockets':[listener]},daemon=True)
             thread.start()
@@ -97,6 +105,8 @@ class SystemTest(unittest.TestCase):
                             page.get_by_label('Password',exact=True).fill('system-test-password')
                             page.get_by_role('button',name='Sign in',exact=True).click()
                             expect(page.get_by_role('heading',name='Overview',exact=True)).to_be_visible(timeout=15000)
+                            expect(page.get_by_role('button',name='View live attendance')).to_have_count(0)
+                            expect(page.get_by_role('button',name='View presentation attendance')).to_have_count(0)
                             page.get_by_role('button',name='Students',exact=True).click()
                             for student_id,name,color in [('s1','Integration Alice',20),('s2','Integration Bob',200)]:
                                 page.get_by_label('Student ID',exact=True).fill(student_id)
