@@ -2,8 +2,9 @@
 import { FormEvent, useEffect, useRef, useState } from 'react';
 
 type Student = {id:string;name:string;grade:string;guardian:string|null;active:number;arrival:string|null;status:string};
+type StudentReference = {id:string;name:string;grade:string;active?:number};
 type Role = 'admin'|'manager'|'teacher'|'student'|'parent';
-type Account = {username:string;role:Role;scope:string;subjects:string;enabled:number;protected?:boolean};
+type Account = {username:string;role:Role;scope:string;subjects:string;enabled:number;protected?:boolean;linked_students?:StudentReference[]};
 const roleNames:Record<Role,string>={admin:'Administrator',manager:'Manager',teacher:'Teacher',student:'Student',parent:'Parent'};
 type Lesson = {id:number;title:string;grade:string;opened:string;closed:string|null;editable:boolean;grace_minutes:number;
   students:{id:string;name:string;arrived:string|null;status:'Present'|'Late'|'Absent'|'Pending'}[]};
@@ -14,7 +15,7 @@ type CalendarDay={day:string;lessons:number;present:number;late:number;absent:nu
 type CameraDevice={id:number;name:string;grade:string;last_seen:string|null;synced_version:string|null;synced_at:string|null;sync_status:'not_synced'|'pending'|'synced'};
 const utcDay=(value:string)=>new Date(value+'T12:00:00Z');
 const dayKey=(value:Date)=>value.toISOString().slice(0,10);
-type Dashboard = {role:Role;username:string;day:string;today:string;lesson_grace_minutes:number;school_timezone:string;rows:Student[];history:{day:string;status:string;count:number}[];activity:{day:string;name:string;arrival:string;status:string}[]};
+type Dashboard = {role:Role;username:string;day:string;today:string;lesson_grace_minutes:number;school_timezone:string;linked_students?:StudentReference[];rows:Student[];history:{day:string;status:string;count:number}[];activity:{day:string;name:string;arrival:string;status:string}[]};
 
 function parseInstant(value:string):Date {
   // The API sends offset-aware UTC. Older server timestamps without an offset were UTC.
@@ -48,7 +49,7 @@ function json(method:string, data:unknown):RequestInit {
   return {method,headers:{'Content-Type':'application/json'},body:JSON.stringify(data)};
 }
 
-function AccountEditor({user,busy,save}:{user:Account;busy:boolean;save:(value:{role:Role;scope:string;subjects:string;enabled:boolean})=>void}) {
+function AccountEditor({user,students,busy,save}:{user:Account;students:Student[];busy:boolean;save:(value:{role:Role;scope:string;subjects:string;enabled:boolean})=>void}) {
   const [role,setRole]=useState(user.role);
   const [scope,setScope]=useState(user.scope);
   const [subjects,setSubjects]=useState(user.subjects.replaceAll("|",", "));
@@ -58,12 +59,16 @@ function AccountEditor({user,busy,save}:{user:Account;busy:boolean;save:(value:{
   return <form className="account-editor" onSubmit={event=>{
     event.preventDefault();
     if(role==='admin'&&user.role!=='admin'&&!window.confirm('Grant this account full administrator access?'))return;
+    if(role==='parent'&&scope&&user.linked_students?.some(student=>student.id!==scope)&&!window.confirm('Change the parent’s linked student? Access to the previous student will be removed.'))return;
     save({role,scope,subjects,enabled});
   }}>
     <label>Role<select value={role} onChange={event=>{setRole(event.target.value as Role);setScope('');setSubjects('');}}>
       {(Object.keys(roleNames) as Role[]).map(option=><option key={option} value={option}>{roleNames[option]}</option>)}
     </select></label>
     {needsScope&&<label>{role==='teacher'?'Exact class or grade':'Student ID'}<input value={scope} onChange={event=>setScope(event.target.value)} required={enabled||role!==user.role} maxLength={100}/></label>}
+    {role==='parent'&&<label>Linked student<select value={scope} onChange={event=>setScope(event.target.value)} required={enabled||role!==user.role}><option value="" disabled>Select a student</option>
+      {students.map(student=><option key={student.id} value={student.id} disabled={Boolean(student.guardian&&student.guardian!==user.username)}>{student.name} · {student.grade} · {student.id}{student.guardian&&student.guardian!==user.username?' (already linked)':''}</option>)}
+    </select></label>}
     {role==='teacher'&&<label>Subjects (comma separated)<input value={subjects} onChange={event=>setSubjects(event.target.value)} maxLength={400} required={enabled}/></label>}
     <label className="toggle-label"><input type="checkbox" checked={enabled} onChange={event=>setEnabled(event.target.checked)}/> Account active</label>
     <button disabled={busy||!changed}>Save changes</button>
@@ -92,7 +97,7 @@ export default function Home() {
   const [resetToken,setResetToken]=useState('');
   const [forgot,setForgot]=useState(false);
   const [inviteToken,setInviteToken]=useState('');
-  const [inviteInfo,setInviteInfo]=useState<{email:string;role:Role}|null>(null);
+  const [inviteInfo,setInviteInfo]=useState<{email:string;role:Role;student_name?:string}|null>(null);
   const [inviteError,setInviteError]=useState('');
   const [devices,setDevices]=useState<CameraDevice[]>([]);
   const [liveRefreshError,setLiveRefreshError]=useState(false);
@@ -102,6 +107,8 @@ export default function Home() {
   const [editingAccount,setEditingAccount]=useState<string|null>(null);
   const [accounts,setAccounts]=useState<Account[]>([]);
   const [inviteRole,setInviteRole]=useState<Role>('parent');
+  const [inviteDelivery,setInviteDelivery]=useState<'email'|'link'>('link');
+  const [invitationLink,setInvitationLink]=useState('');
   const [photos,setPhotos]=useState<number[]>([]);
   const [loading,setLoading]=useState(true);
   const [busy,setBusy]=useState(false);
@@ -149,12 +156,13 @@ export default function Home() {
     setInviteError('');
     if(!inviteToken)return;
     let current=true;
-    api<{email:string;role:Role}>('activation-info',json('POST',{token:inviteToken}))
+    api<{email:string;role:Role;student_name?:string}>('activation-info',json('POST',{token:inviteToken}))
       .then(info=>{if(current)setInviteInfo(info);})
       .catch(error=>{if(current)setInviteError(error.message);});
     return ()=>{current=false;};
   },[inviteToken]);
   useEffect(()=>()=>{stream.current?.getTracks().forEach(track=>track.stop());stream.current=null;},[tab, lessonCamera, lessonId]);
+  useEffect(()=>{if(tab!=='Accounts')setInvitationLink('');},[tab]);
 
   // Keep attendance and device sync status current without changing the selected lesson or date.
   useEffect(()=>{
@@ -246,6 +254,7 @@ export default function Home() {
   if(inviteToken) return <main className="sign"><section className="card"><p className="brand">LIVE TRACE</p><h1>Activate your account</h1>
     {inviteError?<p role="alert">{inviteError} Ask your administrator for a new link.</p>:!inviteInfo?<p role="status">Checking your invitation…</p>:<>
       <p>Choose a password for your {roleNames[inviteInfo.role].toLowerCase()} account.</p>
+      {inviteInfo.student_name&&<p>Parent of <strong>{inviteInfo.student_name}</strong></p>}
       <form onSubmit={event=>formAction(event,async fields=>{
         const password=fields.get('password');
         await api('activate',json('POST',{username:inviteInfo.email,password,token:inviteToken}));
@@ -392,6 +401,12 @@ export default function Home() {
     {notice&&<p className="notice" role="status">{notice}</p>}
     {liveRefreshError&&<p className="notice" role="status">Live refresh unavailable. Showing the last loaded data; retrying automatically.</p>}
     {['Overview','Sessions','Devices'].includes(tab)&&<p>Times are shown in your device's timezone. Attendance dates use {data.school_timezone||'Africa/Cairo'}.</p>}
+    {tab==='Overview'&&data.role==='parent'&&<section className="card"><h2>My child</h2>
+      {data.linked_students?.length?data.linked_students.map(child=>{
+        const attendance=data.rows.find(row=>row.id===child.id);
+        return <div key={child.id} className="section-head"><div><strong>{child.name}</strong><p>{child.grade} · {child.id}</p></div>{attendance&&<div><span className={'pill '+attendance.status.toLowerCase()}>{attendance.status}</span><p>Arrival {localTime(attendance.arrival,true)}</p></div>}</div>;
+      }):<p>No student is linked to your parent account. Ask the school administrator to link your child.</p>}
+    </section>}
     {tab==='Overview'&&reports.length>0&&<section className="card subject-report">
       <h2>{data.role==='teacher'?'Class attendance · '+reports[0].grade:'Attendance by subject'}</h2>
       <p>All closed lessons · Select an absence count to see dates and start times.</p>
@@ -407,7 +422,7 @@ export default function Home() {
         </article>;
       })}
     </section>}
-    {tab==='Overview'&&overviewCalendar}
+    {tab==='Overview'&&(data.role!=='parent'||Boolean(data.linked_students?.length))&&overviewCalendar}
     {tab==='Overview'&&(admin||data.role==='manager')&&<details className="card"><summary>Daily attendance check-ins</summary>{analytics}</details>}
     {((tab==='Overview'&&(admin||data.role==='manager'))||tab==='Students')&&<section className="card"><div className="section-head"><h2>{tab==='Students'?'Student directory':'Daily register'}</h2><input aria-label="Search records" placeholder="Search records" value={filter} onChange={event=>setFilter(event.target.value)}/><select aria-label="Filter by attendance status" value={statusFilter} onChange={event=>setStatusFilter(event.target.value)}><option value="">All statuses</option>{counts.map(({status})=><option key={status}>{status}</option>)}</select>{canExport&&tab==='Overview'&&<><a className="button" href={'/api/export?day='+data.day}>Excel</a><button type="button" onClick={()=>window.print()}>Print / PDF</button></>}</div>
       <div className="table-wrap"><table><thead><tr><th>Student</th><th>ID</th><th>Grade</th><th>Arrival</th><th>Status</th>{showRegisterActions&&<th>Actions</th>}</tr></thead><tbody>{rows.map(row=><tr key={row.id}><td>{row.name}</td><td>{row.id}</td><td>{row.grade||'—'}</td><td>{localTime(row.arrival,true)}</td><td><span className={'pill '+row.status.toLowerCase()}>{row.status}</span></td>{showRegisterActions&&<td className="row-actions">{row.active===1&&(tab==='Students'?<><button onClick={()=>run(async()=>{setPhotos(await api<number[]>('students/'+encodeURIComponent(row.id)+'/photos'));setEditing(row);})}>Edit / photos</button><button onClick={()=>{if(window.confirm('Archive this student and remove their face templates?'))void run(async()=>{await api('students/'+encodeURIComponent(row.id),{method:'DELETE'});await refresh();});}}>Archive</button></>:!row.arrival&&<button disabled={busy} onClick={()=>run(async()=>{const result=await api<{message:string}>('manual/'+encodeURIComponent(row.id),{method:'POST'});await refresh();setNotice(result.message);})}>Record today</button>)}</td>}</tr>)}{rows.length===0&&<tr><td colSpan={showRegisterActions?6:5}>{filter||statusFilter?'No records match these filters.':'No attendance records for this date.'}</td></tr>}</tbody></table></div></section>}
@@ -532,21 +547,25 @@ export default function Home() {
         await api('invite-drafts/'+encodeURIComponent(draft.id)+'/send',{method:'POST'});await refreshDrafts();setNotice('Invitation sent.');
       });}}>{draft.status==='Sent'?'Resend':'Send invitation'}</button>}</td></tr>)}
       </tbody></table></div></section>
-      <section className="card"><h2>Invite a user</h2><p>The invitation is emailed automatically and expires in 24 hours.</p>
+      <section className="card"><h2>Invite a user</h2><p>Choose the account role and delivery method. Invitations expire in 24 hours.</p>
       <form onSubmit={event=>formAction(event,async fields=>{
-        const result=await api<{email:string}>('invitations',json('POST',Object.fromEntries(fields)));
-        setNotice('Invitation sent to '+result.email+'.');
+        setInvitationLink('');
+        const result=await api<{email:string;invite_url?:string}>('invitations',json('POST',Object.fromEntries(fields)));
+        setInvitationLink(result.invite_url||'');
+        setNotice(result.invite_url?'Invitation link created for '+result.email+'.':'Invitation sent to '+result.email+'.');
       })}>
         <label>Email<input type="email" name="email" required/></label>
         <label>Role<select name="role" value={inviteRole} onChange={event=>setInviteRole(event.target.value as Role)}>
           {(['parent','manager','teacher','student'] as Role[]).map(role=><option key={role} value={role}>{roleNames[role]}</option>)}
         </select></label>
         {inviteRole==='teacher'&&<><label>Exact grade or class<input name="scope" required maxLength={100}/></label><label>Subjects (comma separated)<input name="subjects" required maxLength={400}/></label></>}
-        {inviteRole==='student'&&<label>Student<select name="scope" required defaultValue=""><option value="" disabled>Select a student</option>
-          {studentOptions.map(row=><option key={row.id} value={row.id}>{row.name} · {row.grade} · {row.id}</option>)}
+        {(inviteRole==='student'||inviteRole==='parent')&&<label>{inviteRole==='parent'?'Linked student (child)':'Student'}<select key={inviteRole} name="scope" required defaultValue=""><option value="" disabled>Select a student</option>
+          {studentOptions.map(row=><option key={row.id} value={row.id} disabled={inviteRole==='parent'&&Boolean(row.guardian)}>{row.name} · {row.grade} · {row.id}{inviteRole==='parent'&&row.guardian?' (already linked)':''}</option>)}
         </select></label>}
-        <button disabled={busy}>Send invitation</button>
+        <label>Delivery<select name="delivery" value={inviteDelivery} onChange={event=>{setInviteDelivery(event.target.value as 'email'|'link');setInvitationLink('');}}><option value="link">Create shareable link</option><option value="email">Send by email</option></select></label>
+        <button disabled={busy}>{inviteDelivery==='link'?'Create invitation link':'Send invitation'}</button>
       </form></section>
+      {invitationLink&&<section className="card"><label>Invitation link<input readOnly value={invitationLink} onFocus={event=>event.target.select()}/></label><p>Share this link only with the intended recipient. It expires in 24 hours.</p></section>}
       <section className="card"><div className="section-head"><h2>Account control panel</h2>
         <input aria-label="Search accounts" placeholder="Search email or username" value={accountSearch} onChange={event=>setAccountSearch(event.target.value)}/>
         <select aria-label="Filter account role" value={accountRole} onChange={event=>setAccountRole(event.target.value)}><option value="">All roles</option>
@@ -554,11 +573,11 @@ export default function Home() {
         </select></div>
         <div className="table-wrap"><table><thead><tr><th>Account</th><th>Role</th><th>Status</th><th>Scope</th><th>Access controls</th></tr></thead><tbody>
         {accounts.filter(user=>(!accountRole||user.role===accountRole)&&user.username.includes(accountSearch.trim().toLowerCase())).map(user=><tr key={user.username}>
-          <td>{user.username}</td><td>{roleNames[user.role]}</td><td><span className={'pill '+(user.enabled?'present':'absent')}>{user.enabled?'Active':'Disabled'}</span></td><td>{user.scope||'—'}{user.subjects&&<small> · {user.subjects.split('|').join(', ')}</small>}</td>
+          <td>{user.username}</td><td>{roleNames[user.role]}</td><td><span className={'pill '+(user.enabled?'present':'absent')}>{user.enabled?'Active':'Disabled'}</span></td><td>{user.role==='parent'?(user.linked_students?.map(student=>`${student.name} (${student.id})`).join(', ')||'Unlinked'):user.scope||'—'}{user.subjects&&<small> · {user.subjects.split('|').join(', ')}</small>}</td>
           <td>{(user.protected??user.username==='admin')||user.username===data.username?'Protected':editingAccount===user.username?
-            <><AccountEditor key={user.username} user={user} busy={busy} save={value=>run(async()=>{
+            <><AccountEditor key={user.username} user={user} students={studentOptions} busy={busy} save={value=>run(async()=>{
                 await api('accounts/'+encodeURIComponent(user.username),json('PATCH',value));
-                await refreshAccounts();setEditingAccount(null);setNotice('Account access updated.');
+                await refreshAccounts();setStudentOptions((await api<Dashboard>('dashboard')).rows.filter(row=>row.active===1));setEditingAccount(null);setNotice('Account access updated.');
               })}/><button className="text-button" onClick={()=>setEditingAccount(null)}>Cancel</button></>:
             <button onClick={()=>setEditingAccount(user.username)}>Edit access</button>}
           {user.enabled&&user.username.includes('@')&&!user.username.endsWith('.test')&&<button type="button" disabled={busy} onClick={()=>{if(window.confirm('Email a sign-in link to '+user.username+'?'))void run(async()=>{

@@ -53,7 +53,8 @@ class SystemTest(unittest.TestCase):
                                          'LIVETRACE_ADMIN_EMAIL':'admin',
                                          'LIVETRACE_SCHOOL_TIMEZONE':'Africa/Cairo',
                                          'LIVETRACE_LEGACY_TIMEZONE':'UTC',
-                                         'LIVETRACE_PUBLIC_ORIGIN':''}):
+                                         'LIVETRACE_PUBLIC_ORIGIN':'http://127.0.0.1:3070',
+                                         'LIVETRACE_ALLOW_INSECURE_HTTP':'1'}):
                 spec = importlib.util.spec_from_file_location('system_backend', backend_dir/'api.py')
                 backend = importlib.util.module_from_spec(spec)
                 spec.loader.exec_module(backend)
@@ -204,6 +205,32 @@ class SystemTest(unittest.TestCase):
                             print('PASS: Daily register reflects the same live attendance')
                             with backend.database() as db:
                                 self.assertEqual(db.execute('SELECT count(*) FROM device_attendance_events').fetchone()[0],2)
+                            page.get_by_role('button',name='Accounts',exact=True).click()
+                            invite_form=page.locator('section.card').filter(has=page.get_by_role('heading',name='Invite a user',exact=True))
+                            invite_form.get_by_label('Email',exact=True).fill('integration-parent@example.test')
+                            invite_form.locator('select[name=role]').select_option('parent')
+                            invite_form.locator('select[name=scope]').select_option('s1')
+                            invite_form.locator('select[name=delivery]').select_option('link')
+                            invite_form.get_by_role('button',name='Create invitation link').click()
+                            link=page.get_by_label('Invitation link').input_value(timeout=10000)
+                            parent_context=browser.new_context(timezone_id='Asia/Kolkata',locale='en-GB')
+                            try:
+                                parent=parent_context.new_page()
+                                parent.goto(link)
+                                expect(parent.get_by_text('Integration Alice Updated',exact=True)).to_be_visible(timeout=10000)
+                                parent.get_by_label('New password').fill('parent-integration-password')
+                                parent.get_by_role('button',name='Activate and sign in').click()
+                                expect(parent.get_by_role('heading',name='My child',exact=True)).to_be_visible(timeout=15000)
+                                expect(parent.get_by_text('Integration Alice Updated',exact=True).first).to_be_visible()
+                                expect(parent.get_by_text('Integration Bob',exact=True)).to_have_count(0)
+                                expect(parent.get_by_text('Integration Charlie',exact=True)).to_have_count(0)
+                                parent.get_by_role('button',name='Sessions',exact=True).click()
+                                parent_lesson=parent.locator('.lesson-card')
+                                expect(parent_lesson.get_by_role('row',name=re.compile('Integration Alice Updated'))).to_be_visible(timeout=10000)
+                                expect(parent_lesson.get_by_role('row',name=re.compile('Integration Bob|Integration Charlie'))).to_have_count(0)
+                                print('PASS: parent invitation activation and child-only browser portal')
+                            finally:
+                                parent_context.close()
                         finally:
                             browser.close()
             finally:
