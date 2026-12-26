@@ -14,7 +14,7 @@ type CalendarDay={day:string;lessons:number;present:number;late:number;absent:nu
 type CameraDevice={id:number;name:string;grade:string;last_seen:string|null;synced_version:string|null;synced_at:string|null;sync_status:'not_synced'|'pending'|'synced'};
 const utcDay=(value:string)=>new Date(value+'T12:00:00Z');
 const dayKey=(value:Date)=>value.toISOString().slice(0,10);
-type Dashboard = {role:Role;username:string;day:string;today:string;cutoff:string;lesson_grace_minutes:number;school_timezone:string;rows:Student[];history:{day:string;status:string;count:number}[];activity:{day:string;name:string;arrival:string;status:string}[]};
+type Dashboard = {role:Role;username:string;day:string;today:string;lesson_grace_minutes:number;school_timezone:string;rows:Student[];history:{day:string;status:string;count:number}[];activity:{day:string;name:string;arrival:string;status:string}[]};
 
 function parseInstant(value:string):Date {
   // The API sends offset-aware UTC. Older server timestamps without an offset were UTC.
@@ -570,7 +570,7 @@ export default function Home() {
         {!accounts.some(user=>(!accountRole||user.role===accountRole)&&user.username.includes(accountSearch.trim().toLowerCase()))&&<p>No accounts match these filters.</p>}
       </section>
     </>}
-    {admin&&tab==='Settings'&&<section className="card"><h2>Attendance policy</h2><p>Daily gate cutoff and calendar dates use {data.school_timezone||'Africa/Cairo'}. Lesson lateness is measured from the session's actual opening time. Changes to the grace period apply to newly opened sessions.</p><form onSubmit={event=>formAction(event,async fields=>{await api('settings',json('PUT',{cutoff:fields.get('cutoff'),lesson_grace_minutes:Number(fields.get('lesson_grace_minutes'))}));await refresh();setNotice('Attendance policy saved.');})}><label>Daily late cutoff<input type="time" name="cutoff" defaultValue={data.cutoff} required/></label><label>Lesson grace period (minutes)<input type="number" name="lesson_grace_minutes" min={0} max={180} step={1} defaultValue={data.lesson_grace_minutes??10} required/></label><button disabled={busy}>Save policy</button></form></section>}
+    {admin&&tab==='Settings'&&<section className="card"><h2>Attendance policy</h2><p>Students are marked late after the grace period counted from the session's actual opening time. Changes apply to newly opened sessions.</p><form onSubmit={event=>formAction(event,async fields=>{await api('settings',json('PUT',{lesson_grace_minutes:Number(fields.get('lesson_grace_minutes'))}));await refresh();setNotice('Attendance policy saved.');})}><label>Lesson grace period (minutes)<input type="number" name="lesson_grace_minutes" min={0} max={180} step={1} defaultValue={data.lesson_grace_minutes??10} required/></label><button disabled={busy}>Save policy</button></form></section>}
     </main>
   </div>;
 }

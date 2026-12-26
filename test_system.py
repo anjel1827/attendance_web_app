@@ -153,6 +153,7 @@ class SystemTest(unittest.TestCase):
                             print('PASS: student edit invalidates and refreshes device gallery')
 
                             page.get_by_role('button',name='Settings',exact=True).click()
+                            expect(page.get_by_label('Daily late cutoff')).to_have_count(0)
                             page.get_by_label('Lesson grace period (minutes)').fill('5')
                             page.get_by_role('button',name='Save policy').click()
                             expect(page.get_by_text('Attendance policy saved.',exact=True)).to_be_visible()
