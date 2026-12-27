@@ -210,7 +210,7 @@ class SystemTest(unittest.TestCase):
                             invite_form.get_by_label('Email',exact=True).fill('integration-parent@example.test')
                             invite_form.locator('select[name=role]').select_option('parent')
                             invite_form.locator('select[name=scope]').select_option('s1')
-                            invite_form.locator('select[name=delivery]').select_option('link')
+                            expect(invite_form.locator('select[name=delivery]')).to_have_count(0)
                             invite_form.get_by_role('button',name='Create invitation link').click()
                             link=page.get_by_label('Invitation link').input_value(timeout=10000)
                             parent_context=browser.new_context(timezone_id='Asia/Kolkata',locale='en-GB')

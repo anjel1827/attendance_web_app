@@ -107,8 +107,8 @@ export default function Home() {
   const [editingAccount,setEditingAccount]=useState<string|null>(null);
   const [accounts,setAccounts]=useState<Account[]>([]);
   const [inviteRole,setInviteRole]=useState<Role>('parent');
-  const [inviteDelivery,setInviteDelivery]=useState<'email'|'link'>('link');
   const [invitationLink,setInvitationLink]=useState('');
+  const [resetLink,setResetLink]=useState('');
   const [photos,setPhotos]=useState<number[]>([]);
   const [loading,setLoading]=useState(true);
   const [busy,setBusy]=useState(false);
@@ -162,7 +162,7 @@ export default function Home() {
     return ()=>{current=false;};
   },[inviteToken]);
   useEffect(()=>()=>{stream.current?.getTracks().forEach(track=>track.stop());stream.current=null;},[tab, lessonCamera, lessonId]);
-  useEffect(()=>{if(tab!=='Accounts')setInvitationLink('');},[tab]);
+  useEffect(()=>{if(tab!=='Accounts'){setInvitationLink('');setResetLink('');}},[tab]);
 
   // Keep attendance and device sync status current without changing the selected lesson or date.
   useEffect(()=>{
@@ -245,11 +245,7 @@ export default function Home() {
         setResetToken('');setForgot(false);setNotice('Password changed. Sign in again.');
       })}><label>Email<input type="email" name="username" required/></label><label>New password<input type="password" name="password" minLength={10} autoComplete="new-password" required/></label><button disabled={busy}>Reset password</button></form>
       <p role="status">{notice}</p></section></main>;
-  if(!data && forgot) return <main className="sign"><section className="card"><p className="brand">LIVE TRACE</p><h1>Reset your password</h1><p>Enter the email associated with your account.</p>
-      <form onSubmit={event=>formAction(event,async fields=>{
-        await api('password-reset',json('POST',Object.fromEntries(fields)));
-        setNotice('If this account can be reset, a link will arrive by email.');
-      })}><label>Email<input type="email" name="email" required/></label><button disabled={busy}>Send reset link</button></form>
+  if(!data && forgot) return <main className="sign"><section className="card"><p className="brand">LIVE TRACE</p><h1>Reset your password</h1><p>Contact your administrator for help resetting your password.</p>
       <button className="text-button" onClick={()=>{setForgot(false);setNotice('');}}>Back to sign in</button><p role="status">{notice}</p></section></main>;
   if(inviteToken) return <main className="sign"><section className="card"><p className="brand">LIVE TRACE</p><h1>Activate your account</h1>
     {inviteError?<p role="alert">{inviteError} Ask your administrator for a new link.</p>:!inviteInfo?<p role="status">Checking your invitation…</p>:<>
@@ -536,23 +532,25 @@ export default function Home() {
         {day.map(line=>{const [period,title,teacher]=line.split('|');const slots=period.split('-').map(Number);const start=['07:45','08:25','09:05','09:45','10:45','11:25','12:05','12:45','13:40','14:20','14:55'];const end=['08:25','09:05','09:45','10:25','11:25','12:05','12:45','13:25','14:20','14:55','15:30'];return <div key={period} className="schedule-entry"><small>{start[slots[0]-1]}–{end[slots[slots.length-1]-1]}</small><strong>{title}</strong><span>{teacher}</span></div>;})}
       </article>)}</div></section>}
     {admin&&tab==='Accounts'&&<>
-      <section className="card"><div className="section-head"><div><h2>Prepared invitations</h2><p>Save an email first. Sending is a separate action.</p></div><input aria-label="Search prepared invitations" placeholder="Search by name" value={draftSearch} onChange={event=>setDraftSearch(event.target.value)}/></div>
-      <div className="table-wrap"><table><thead><tr><th>Name</th><th>Role</th><th>Status</th><th>Email</th><th>Send</th></tr></thead><tbody>
+      <section className="card"><div className="section-head"><div><h2>Prepared invitations</h2><p>Save the account email, then create an invitation link to share.</p></div><input aria-label="Search prepared invitations" placeholder="Search by name" value={draftSearch} onChange={event=>setDraftSearch(event.target.value)}/></div>
+      <div className="table-wrap"><table><thead><tr><th>Name</th><th>Role</th><th>Status</th><th>Email</th><th>Invitation link</th></tr></thead><tbody>
       {drafts.filter(draft=>draft.name.toLowerCase().includes(draftSearch.trim().toLowerCase())).map(draft=><tr key={draft.id}><td>{draft.name}</td><td>{roleNames[draft.role]}{draft.subjects&&<small> · {draft.subjects.split("|").join(", ")}</small>}</td><td>{draft.status}</td><td>
       <form key={draft.email||'empty'} onSubmit={event=>formAction(event,async fields=>{
         await api('invite-drafts/'+encodeURIComponent(draft.id),json('PUT',Object.fromEntries(fields)));
-        await refreshDrafts();setNotice('Email saved. Invitation is ready to send.');
+        await refreshDrafts();setNotice('Email saved. Create an invitation link.');
       })}><input aria-label={'Email for '+draft.name} type="email" name="email" required defaultValue={draft.email||''} readOnly={draft.status!=='Draft'}/>{draft.status==='Draft'&&<button disabled={busy}>Save email</button>}</form></td>
-      <td>{draft.email&&draft.status!=='Activated'&&<button disabled={busy} onClick={()=>{if(window.confirm('Send an invitation to '+draft.email+'?'))void run(async()=>{
-        await api('invite-drafts/'+encodeURIComponent(draft.id)+'/send',{method:'POST'});await refreshDrafts();setNotice('Invitation sent.');
-      });}}>{draft.status==='Sent'?'Resend':'Send invitation'}</button>}</td></tr>)}
+      <td>{draft.email&&draft.status!=='Activated'&&<button disabled={busy} onClick={()=>void run(async()=>{
+        setInvitationLink('');
+        const result=await api<{email:string;invite_url:string}>('invite-drafts/'+encodeURIComponent(draft.id)+'/link',{method:'POST'});
+        setInvitationLink(result.invite_url);await refreshDrafts();setNotice('Invitation link created for '+result.email+'.');
+      })}>{draft.status==='Link created'?'Create new link':'Create link'}</button>}</td></tr>)}
       </tbody></table></div></section>
-      <section className="card"><h2>Invite a user</h2><p>Choose the account role and delivery method. Invitations expire in 24 hours.</p>
+      <section className="card"><h2>Invite a user</h2><p>Choose the account role and create a shareable link. Invitations expire in 24 hours.</p>
       <form onSubmit={event=>formAction(event,async fields=>{
         setInvitationLink('');
-        const result=await api<{email:string;invite_url?:string}>('invitations',json('POST',Object.fromEntries(fields)));
-        setInvitationLink(result.invite_url||'');
-        setNotice(result.invite_url?'Invitation link created for '+result.email+'.':'Invitation sent to '+result.email+'.');
+        const result=await api<{email:string;invite_url:string}>('invitations',json('POST',Object.fromEntries(fields)));
+        setInvitationLink(result.invite_url);
+        setNotice('Invitation link created for '+result.email+'.');
       })}>
         <label>Email<input type="email" name="email" required/></label>
         <label>Role<select name="role" value={inviteRole} onChange={event=>setInviteRole(event.target.value as Role)}>
@@ -562,10 +560,10 @@ export default function Home() {
         {(inviteRole==='student'||inviteRole==='parent')&&<label>{inviteRole==='parent'?'Linked student (child)':'Student'}<select key={inviteRole} name="scope" required defaultValue=""><option value="" disabled>Select a student</option>
           {studentOptions.map(row=><option key={row.id} value={row.id} disabled={inviteRole==='parent'&&Boolean(row.guardian)}>{row.name} · {row.grade} · {row.id}{inviteRole==='parent'&&row.guardian?' (already linked)':''}</option>)}
         </select></label>}
-        <label>Delivery<select name="delivery" value={inviteDelivery} onChange={event=>{setInviteDelivery(event.target.value as 'email'|'link');setInvitationLink('');}}><option value="link">Create shareable link</option><option value="email">Send by email</option></select></label>
-        <button disabled={busy}>{inviteDelivery==='link'?'Create invitation link':'Send invitation'}</button>
+        <button disabled={busy}>Create invitation link</button>
       </form></section>
       {invitationLink&&<section className="card"><label>Invitation link<input readOnly value={invitationLink} onFocus={event=>event.target.select()}/></label><p>Share this link only with the intended recipient. It expires in 24 hours.</p></section>}
+      {resetLink&&<section className="card"><label>Password reset link<input readOnly value={resetLink} onFocus={event=>event.target.select()}/></label><p>Share this one-time link only with the account owner. It expires in 30 minutes.</p></section>}
       <section className="card"><div className="section-head"><h2>Account control panel</h2>
         <input aria-label="Search accounts" placeholder="Search email or username" value={accountSearch} onChange={event=>setAccountSearch(event.target.value)}/>
         <select aria-label="Filter account role" value={accountRole} onChange={event=>setAccountRole(event.target.value)}><option value="">All roles</option>
@@ -580,9 +578,11 @@ export default function Home() {
                 await refreshAccounts();setStudentOptions((await api<Dashboard>('dashboard')).rows.filter(row=>row.active===1));setEditingAccount(null);setNotice('Account access updated.');
               })}/><button className="text-button" onClick={()=>setEditingAccount(null)}>Cancel</button></>:
             <button onClick={()=>setEditingAccount(user.username)}>Edit access</button>}
-          {user.enabled&&user.username.includes('@')&&!user.username.endsWith('.test')&&<button type="button" disabled={busy} onClick={()=>{if(window.confirm('Email a sign-in link to '+user.username+'?'))void run(async()=>{
-            await api('accounts/'+encodeURIComponent(user.username)+'/send-sign-in',{method:'POST'});setNotice('Sign-in link sent.');
-          });}}>Send sign-in link</button>}</td>
+          {user.enabled&&user.role!=='admin'&&<button type="button" disabled={busy} onClick={()=>void run(async()=>{
+            setResetLink('');
+            const result=await api<{email:string;reset_url:string}>('accounts/'+encodeURIComponent(user.username)+'/reset-link',{method:'POST'});
+            setResetLink(result.reset_url);setNotice('Password reset link created for '+result.email+'.');
+          })}>Create reset link</button>}</td>
         </tr>)}
         </tbody></table></div>
         {!accounts.some(user=>(!accountRole||user.role===accountRole)&&user.username.includes(accountSearch.trim().toLowerCase()))&&<p>No accounts match these filters.</p>}
